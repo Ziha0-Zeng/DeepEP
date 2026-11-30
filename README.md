@@ -19,19 +19,19 @@ Modified by Joyce_An 2026
 
 ---
 
-**DeepEP V2 昇腾版。** Prefill 与 Decode 共用 `deep_ep.ElasticBuffer` 接口，通过 `dispatch()` 和 `combine()` 完成 token 分发与结果归并。
+**DeepEP v1.0.0 正式发布。** 本版面向 Ascend 950，提供 MoE 推理与训练所需的专家并行通信，支持源码构建和 `ascend-deepep` wheel 安装。 [快速开始](#快速开始)
 
-### 新增特性
+### 版本亮点
 
-- **高吞吐 Prefill：** 基于 URMA 的 dispatch/combine，集成 notify 与 Server 级 token 去重，支持 EP32/64/128/256；具体支持范围见 [Elastic 文档](docs/elastic.md)。
-- **低时延 Decode：** 通过同一 V2 接口提供小批量 dispatch/combine，覆盖 EP64/128。
-- **MegaMoE Prefill（实验性）：** W4A8 通信与专家计算融合，覆盖 EP32/64/128。
-- **MegaMoE Decode（实验性）：** 小批量 W4A8 融合推理，覆盖 EP64/128，与 Prefill 共用同一个 MegaMoE 前向入口。
-- **MegaMoE BF16 推理与训练（实验性）：** Ascend950 上的推理和训练共用 BF16 前向接口，训练支持 PyTorch autograd。
+- **拓扑自动识别与选择。** `deep_ep.Buffer`（V1）和 `deep_ep.ElasticBuffer`（V2）支持自动识别和手动选择 Mesh+PCIe、Mesh+Clos、Global Clos。Mesh+PCIe 使用 MTE，Global Clos 使用 UDMA 传输 payload、MTE 处理元数据和本地搬运。 [机型后端说明](docs/machine_backends.md)
+- **Mesh+Clos 高吞吐 Prefill 与低时延 Decode。** 两条路径共用 `ElasticBuffer.dispatch()` 和 `combine()`。各路径的形状、数据类型和工作区约束见 [Elastic 文档](docs/elastic.md)。
+- **Global Clos 多 Buffer 与超时诊断。** 各 Buffer 使用独立 SHMEM 实例，同一设备上的 Buffer 共用通信流。V2 Combine 支持分别设置通信与归约核数，Host 和 NPU 等待超时可配置。 [Global Clos 配置](docs/machine_backends.md#全-clos-超时配置)
+- **MegaMoE（实验性）。** 融合 token 分发、专家分组矩阵乘、SwiGLU 和结果归并。支持 W4A8、W8A8 量化推理，以及 BF16 推理与训练，训练支持 PyTorch autograd。W4A8 支持共享专家。 [MegaMoE 使用说明](experiments/megamoe/README.md)
+- **EpGmmFused（实验性）。** 提供 BF16 的 `alltoallv_gmm` 和 `gmm_alltoallv`，分别融合 AllToAllV → GMM 和 GMM → AllToAllV，按需启用构建。 [EpGmmFused 使用说明](experiments/ep_gmm_fused/README.md)
 
 ### 架构
 
-DeepEP V2 提供 token 分发与归并接口。MegaMoE 将分发、专家计算和归并融合在同一次前向调用中，并为 BF16 训练提供反向算子。
+DeepEP 提供 token 分发与归并接口。MegaMoE 将分发、专家计算和归并融合在同一次前向调用中，并为 BF16 训练提供反向算子。
 
 <p align="center">
   <a href="figures/architecture.svg">
@@ -42,10 +42,13 @@ DeepEP V2 提供 token 分发与归并接口。MegaMoE 将分发、专家计算�
 ```text
 DeepEP/
 ├── deep_ep/
-│   ├── buffers/             # Python 接口
+│   ├── backends/            # 拓扑后端和 Direct 公共实现
+│   ├── buffers/             # ElasticBuffer 接口与布局
 │   └── utils/               # 事件与公共工具
+├── ascend_deepep/           # 旧版 Python 导入兼容层
 ├── csrc/
 │   ├── bindings/            # Python/C++ 绑定
+│   ├── direct/              # Mesh+PCIe 与 Global Clos 共用原生实现
 │   ├── runtime/             # 通信资源与生命周期
 │   ├── ops/                 # Host 校验与算子启动
 │   └── kernels/             # Ascend C 通信算子
@@ -55,9 +58,9 @@ DeepEP/
 ├── cmake/                   # 构建与安装
 ├── third-party/             # 依赖组件
 ├── configs/                 # 部署与执行配置
+├── scripts/                 # SDK 准备、机型检查与打包验证
 ├── tests/                   # 正确性与回归测试
 ├── benchmarks/              # 性能测试
-├── examples/                # 集成示例
 ├── docs/                    # 详细文档
 └── figures/                 # 架构与性能图
 ```
@@ -72,15 +75,17 @@ DeepEP/
 
 | 组件 | 要求 |
 | --- | --- |
-| 平台 | Linux、Ascend950、CANN 9.2.0（此版本包含达成极致性能所需的配置，该版本计划于10.15发布） |
+| 平台 | Linux、Ascend 950、兼容的 CANN 9.2.0 构建及配套 950 ops 算子包 |
 | Python | ≥ 3.11 |
 | 构建工具 | C++17、CMake ≥ 3.20、Make 或 Ninja、Ascend C/Bisheng |
-| 驱动和固件 | 请配套使用华为发布的Q3 HDK版本，此版本包含达成极致性能所需的配置，该版本计划于10.15发布 |
+| 驱动和固件 | 请配套使用华为发布的Q3 HDK版本，此版本包含达成极致性能所需的配置 |
 | 框架 | PyTorch 与 `torch_npu` |
 | 通信 | [dependencies.lock.json](dependencies.lock.json) 固定版本的 SHMEM；URMA 运行时 |
 | MegaMoE | CATLASS、SHMEM，依赖版本见 [MegaMoE 使用说明](experiments/megamoe/README.md) |
 
-### 安装 SHMEM 依赖
+### 方式一： 源码构建
+
+#### 安装 SHMEM 依赖
 
 源码构建时按照[构建指南](docs/build.md)准备 SHMEM SDK，并加载 CANN 环境：
 
@@ -89,19 +94,7 @@ source /path/to/ascend-toolkit/set_env.sh
 export SHMEM_ROOT=/path/to/shmem-sdk
 ```
 
-wheel 包含构建所用的 SHMEM 运行库。安装后只需加载匹配的 CANN 环境，
-无需设置 `SHMEM_ROOT` 或手动添加 SHMEM 的 `LD_LIBRARY_PATH`；`SHMEM_ROOT` 仅用于选择构建 SDK。
-
-### 开发
-
-```bash
-python -m pip install -r requirements-dev.txt
-python -m pytest tests/elastic/test_dispatch.py tests/elastic/test_combine.py -q
-```
-
-贡献要求见 [CONTRIBUTING.md](CONTRIBUTING.md)，NPU 测试命令见[测试说明](tests/README.md)。
-
-### 安装
+#### 编译与安装
 
 ```bash
 git clone https://github.com/lueelu/DeepEP.git
@@ -113,7 +106,7 @@ python -m pip install -v --no-build-isolation --no-deps .
 
 发行包名为 `ascend-deepep`，Python 导入名为 `deep_ep`。Wheel 打包和多机安装见[构建指南](docs/build.md)。
 
-### 安装 MegaMoE
+#### 构建 MegaMoE（可选）
 
 在匹配 Torch/torch_npu 的环境中加载 CANN 9.2.0 后运行：
 
@@ -122,6 +115,33 @@ bash experiments/megamoe/scripts/build.sh
 ```
 
 脚本准备依赖并安装包含 W4A8、W8A8、BF16 和 Timer 支持的 MegaMoE wheel。再次构建时会复用已校验的 SHMEM。手动构建时设置 `DEEPEP_BUILD_MEGAMOE=ON`，多机配置和验证步骤见 [MegaMoE 使用说明](experiments/megamoe/README.md)。
+
+### 方式二： 使用 wheel 包
+
+发行包名为 `ascend-deepep`，Python 导入名为 `deep_ep`。
+
+#### 从 PyPI 安装
+
+在目标 Python 环境中执行以下命令。pip 会按 CPython 版本和平台自动选择匹配的 wheel。 [PyPI 项目页](https://pypi.org/project/ascend-deepep/)
+
+```bash
+python -m pip install ascend-deepep
+```
+
+如果发布的是 beta 或 `.dev` 预发布版本，使用 `--pre` 安装，也可以用 `==` 指定已发布的版本号。
+
+```bash
+python -m pip install --pre ascend-deepep
+```
+
+### 开发
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m pytest tests/elastic/test_dispatch.py tests/elastic/test_combine.py -q
+```
+
+贡献要求见 [CONTRIBUTING.md](CONTRIBUTING.md)，NPU 测试命令见[测试说明](tests/README.md)。
 
 ## 接口与示例
 
