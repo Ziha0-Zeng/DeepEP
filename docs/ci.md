@@ -1,6 +1,6 @@
 # DeepEP CI 部署与门禁
 
-本流水线参考 flash-linear-attention-npu 的管理员评论触发、可信 CI 定义、独立设备执行及结果汇总方式。
+本流水线参考 flash-linear-attention-npu 的评论触发、可信 CI 定义、独立设备执行及结果汇总方式。
 当前只覆盖基础 DeepEP 的 CPU、打包、Runtime 和单机 A5 HT，不宣称覆盖 LL、MegaMoE 或 EpGmmFused。
 
 ## 自动 CPU 检查
@@ -61,15 +61,15 @@ export DEEPEP_CI_LOCK=/var/lock/deepep-ci-machine.lock
 
 ## 触发方式及执行范围
 
-workflow 首次合入默认分支后，管理员可在 PR 评论：
+workflow 合入默认分支后，具有仓库写权限的协作者可在 PR 评论：
 
 ```text
 /run-npu-ci quick
 /run-npu-ci full
 ```
 
-也可以从 Actions 的 `DeepEP A5 HT CI` 手动填写 PR 编号。
-只有仓库 Admin 可触发。工作流使用默认分支的 CI 定义，接受指向默认分支的非草稿、未关闭 PR。
+仓库 Admin 也可以从 Actions 的 `DeepEP A5 HT CI` 手动填写 PR 编号。
+评论触发要求 Write 或更高仓库权限。工作流使用默认分支的 CI 定义，接受指向默认分支的非草稿、未关闭 PR。
 触发前，把当前默认分支合入 PR 分支或将 PR 分支变基到当前默认分支。
 评论 workflow 需要存在于默认分支才会接收 issue_comment 事件。
 
@@ -96,7 +96,7 @@ Combine 显式关闭 1 GiB huge-page 工作区要求，验证普通分配路径�
 ## 状态和产物
 
 默认分支上的 PR 就绪、新建、更新、重开或修改时，元数据 workflow 为当前 head SHA 补写缺少的 pending 状态。
-它使用默认分支的状态脚本。管理员触发后，prepare 固定 head/base/CI SHA，设备 job 检出精确 head 并验证它包含该 base。
+它使用默认分支的状态脚本。prepare 复核请求者的权限并固定 head/base/CI SHA，设备 job 检出精确 head 并验证它包含该 base。
 同一 PR 的运行串行，正在运行的任务可完成，本机不同 PR 通过共享机器锁串行占用资源。
 
 | PR 检查名 | 内容 |

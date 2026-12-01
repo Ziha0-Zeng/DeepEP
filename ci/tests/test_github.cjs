@@ -5,7 +5,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { request, validateReport, expectedStages, markPending, prepare, finalize } = require('../github.cjs');
+const { request, validateReport, expectedStages, markPending, dispatchFromComment, prepare, finalize } =
+  require('../github.cjs');
 
 const env = {
   CI_PR: '8', CI_MODE: 'quick', CI_HEAD_SHA: 'a'.repeat(40), CI_BASE_SHA: 'b'.repeat(40),
@@ -40,6 +41,7 @@ test('reject stale, partial and diagnostic-only reports', () => {
 });
 
 function mocks() {
+  const dispatches = [];
   const statuses = [];
   const failures = [];
   const outputs = {};
@@ -48,6 +50,7 @@ function mocks() {
     head: { sha: env.CI_HEAD_SHA, repo: { full_name: 'fork/DeepEP' } }, base: { ref: 'main' },
   };
   const github = { rest: {
+    actions: { createWorkflowDispatch: async input => dispatches.push(input) },
     pulls: { get: async () => ({ data: pr }) },
     repos: {
       getCollaboratorPermissionLevel: async () => ({ data: { permission: 'admin' } }),
@@ -63,9 +66,10 @@ function mocks() {
   };
   const context = {
     actor: 'admin', ref: 'refs/heads/main', repo: { owner: 'owner', repo: 'DeepEP' },
-    serverUrl: 'https://github.com', runId: 100, payload: { pull_request: pr },
+    serverUrl: 'https://github.com', runId: 100, issue: { number: 8 },
+    payload: { pull_request: pr, comment: { body: '' } },
   };
-  return { github, core, context, pr, statuses, failures, outputs, env };
+  return { github, core, context, pr, dispatches, statuses, failures, outputs, env };
 }
 
 test('initialize only missing contexts on the PR head', async () => {
@@ -79,15 +83,60 @@ test('initialize only missing contexts on the PR head', async () => {
   assert.ok(m.statuses.every(status => status.context !== 'DeepEP / A5 HT'));
 });
 
-test('only admin and default branch definitions can queue runners', async () => {
+test('write collaborators can request quick or full from a PR comment', async () => {
+  for (const role_name of ['write', 'maintain']) {
+    for (const mode of ['quick', 'full']) {
+      const m = mocks();
+      m.context.actor = 'contributor';
+      m.context.payload.comment.body = `/run-npu-ci ${mode}`;
+      m.github.rest.repos.getCollaboratorPermissionLevel = async ({ username }) => {
+        assert.equal(username, 'contributor');
+        return { data: { permission: 'write', role_name } };
+      };
+      await dispatchFromComment(m);
+      assert.deepEqual(m.dispatches, [{
+        ...m.context.repo, workflow_id: 'npu-ci.yml', ref: 'main',
+        inputs: { pr_number: '8', ci_mode: mode, requested_by: 'contributor' },
+      }]);
+
+      m.context.actor = 'github-actions[bot]';
+      m.env = { ...env, CI_MODE: mode, CI_TRIGGERING_ACTOR: m.context.actor, CI_REQUESTED_BY: 'contributor' };
+      await prepare(m);
+      assert.equal(m.outputs.head_sha, env.CI_HEAD_SHA);
+      assert.equal(m.statuses.length, 4);
+    }
+  }
+});
+
+test('comment dispatch requires a valid command, write access and a ready PR', async () => {
+  const m = mocks();
+  m.context.payload.comment.body = '/run-npu-ci unsupported';
+  await dispatchFromComment(m);
+  assert.equal(m.dispatches.length, 0);
+
+  m.context.payload.comment.body = '/run-npu-ci quick';
+  for (const permission of ['read', 'none']) {
+    m.github.rest.repos.getCollaboratorPermissionLevel = async () => ({ data: { permission } });
+    await assert.rejects(dispatchFromComment(m), /write access/);
+  }
+  m.github.rest.repos.getCollaboratorPermissionLevel = async () => ({ data: { permission: 'write' } });
+  m.pr.draft = true;
+  await assert.rejects(dispatchFromComment(m), /ready PR/);
+  assert.equal(m.dispatches.length, 0);
+});
+
+test('prepare checks the current authorizer and default branch definition', async () => {
   const m = mocks();
   await prepare(m);
   assert.equal(m.outputs.head_sha, env.CI_HEAD_SHA);
   assert.equal(m.outputs.base_ref, 'main');
   assert.equal(m.statuses.length, 4);
   assert.equal(m.statuses[0].state, 'pending');
-  m.github.rest.repos.getCollaboratorPermissionLevel = async () => ({ data: { permission: 'write' } });
-  await assert.rejects(prepare(m), /admin/);
+  const writer = mocks();
+  writer.context.actor = 'contributor';
+  writer.github.rest.repos.getCollaboratorPermissionLevel = async () => ({ data: { permission: 'write' } });
+  await assert.rejects(prepare(writer), /admin access/);
+  assert.equal(writer.statuses.length, 0);
   const branch = mocks();
   branch.context.ref = 'refs/heads/pr-changes';
   await assert.rejects(prepare(branch), /default branch/);
@@ -95,17 +144,15 @@ test('only admin and default branch definitions can queue runners', async () => 
   stale.env = { ...env, CI_TRUSTED_SHA: 'c'.repeat(40) };
   await assert.rejects(prepare(stale), /Default branch changed/);
   const rerun = mocks();
-  rerun.env = { ...env, CI_TRIGGERING_ACTOR: 'contributor' };
+  rerun.env = { ...env, CI_TRIGGERING_ACTOR: 'contributor', CI_REQUESTED_BY: 'admin' };
   rerun.github.rest.repos.getCollaboratorPermissionLevel = async ({ username }) => ({
     data: { permission: username === 'admin' ? 'admin' : 'write' },
   });
-  await assert.rejects(prepare(rerun), /admin/);
-  const comment = mocks();
-  comment.context.actor = 'github-actions[bot]';
-  comment.env = { ...env, CI_TRIGGERING_ACTOR: 'github-actions[bot]', CI_REQUESTED_BY: 'admin' };
-  comment.github.rest.repos.getCollaboratorPermissionLevel = rerun.github.rest.repos.getCollaboratorPermissionLevel;
-  await prepare(comment);
-  assert.equal(comment.outputs.head_sha, env.CI_HEAD_SHA);
+  await assert.rejects(prepare(rerun), /admin access/);
+  const revoked = mocks();
+  revoked.env = { ...env, CI_TRIGGERING_ACTOR: 'github-actions[bot]', CI_REQUESTED_BY: 'contributor' };
+  revoked.github.rest.repos.getCollaboratorPermissionLevel = async () => ({ data: { permission: 'read' } });
+  await assert.rejects(prepare(revoked), /write access/);
 });
 
 function writeArtifacts(workspace, result) {

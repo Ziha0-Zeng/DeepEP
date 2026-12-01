@@ -99,7 +99,7 @@ async function markPending({ github, context }) {
   for (const name of contexts.filter(name => !initialized.has(name))) {
     await github.rest.repos.createCommitStatus({
       ...context.repo, sha: pr.head.sha, context: name, state: 'pending', target_url: pr.html_url,
-      description: 'Awaiting admin /run-npu-ci quick or full',
+      description: 'Awaiting a collaborator to run /run-npu-ci quick or full',
     });
   }
 }
@@ -108,19 +108,46 @@ function runUrl(context) {
   return `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
 }
 
+async function requireTriggerAccess(github, repo, username, minimumPermission) {
+  if (!username) throw new Error('The A5 run must identify its requester');
+  const { data } = await github.rest.repos.getCollaboratorPermissionLevel({ ...repo, username });
+  // GitHub reports Maintain as write in the base permission field.
+  if (data.permission !== 'admin' && data.permission !== minimumPermission) {
+    throw new Error(`Repository ${minimumPermission} access is required`);
+  }
+}
+
+async function getReadyPullRequest(github, repo, pull_number, defaultBranch) {
+  const { data: pr } = await github.rest.pulls.get({ ...repo, pull_number });
+  if (pr.state !== 'open' || pr.draft || !pr.head.repo || pr.base.ref !== defaultBranch) {
+    throw new Error('Expected an open, ready PR targeting the default branch');
+  }
+  return pr;
+}
+
+async function dispatchFromComment({ github, context }) {
+  const match = context.payload.comment.body.trim().match(/^\/run-npu-ci(?:\s+(quick|full))?$/);
+  if (!match) return;
+
+  const { actor, issue, repo } = context;
+  await requireTriggerAccess(github, repo, actor, 'write');
+  const { data } = await github.rest.repos.get(repo);
+  await getReadyPullRequest(github, repo, issue.number, data.default_branch);
+  await github.rest.actions.createWorkflowDispatch({
+    ...repo, workflow_id: 'npu-ci.yml', ref: data.default_branch,
+    inputs: { pr_number: String(issue.number), ci_mode: match[1] || 'quick', requested_by: actor },
+  });
+}
+
 async function prepare({ github, context, core, env }) {
   const { pull_number } = request(env);
   const actor = env.CI_TRIGGERING_ACTOR || context.actor;
-  const username = actor === 'github-actions[bot]' ? env.CI_REQUESTED_BY : actor;
-  if (!username) throw new Error('A repository admin must request the A5 run');
-  const { data: permission } = await github.rest.repos.getCollaboratorPermissionLevel({ ...context.repo, username });
-  if (permission.permission !== 'admin') throw new Error('Repository admin permission is required');
+  const dispatchedByBot = actor === 'github-actions[bot]';
+  const username = dispatchedByBot ? env.CI_REQUESTED_BY : actor;
+  await requireTriggerAccess(github, context.repo, username, dispatchedByBot ? 'write' : 'admin');
   const { data: repo } = await github.rest.repos.get(context.repo);
   if (context.ref !== `refs/heads/${repo.default_branch}`) throw new Error('Run the default branch CI definition');
-  const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number });
-  if (pr.state !== 'open' || pr.draft || !pr.head.repo || pr.base.ref !== repo.default_branch) {
-    throw new Error('Expected an open, ready PR targeting the default branch');
-  }
+  const pr = await getReadyPullRequest(github, context.repo, pull_number, repo.default_branch);
   const { data: branch } = await github.rest.repos.getBranch({ ...context.repo, branch: pr.base.ref });
   for (const sha of [pr.head.sha, branch.commit.sha]) {
     if (!/^[a-f0-9]{40}$/.test(sha)) throw new Error('Invalid source revision');
@@ -198,4 +225,6 @@ async function finalize({ github, context, core, env }) {
   }
 }
 
-module.exports = { markPending, prepare, finalize, request, validateReport, validateArtifacts, expectedStages };
+module.exports = {
+  markPending, dispatchFromComment, prepare, finalize, request, validateReport, validateArtifacts, expectedStages,
+};

@@ -13,7 +13,7 @@ on:
         options: [quick, full]
         default: quick
       requested_by:
-        description: Original admin for comment dispatch
+        description: Original requester for comment dispatch
         default: ''
 
 permissions:

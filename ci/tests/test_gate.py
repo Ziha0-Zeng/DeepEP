@@ -109,8 +109,12 @@ class GateTests(unittest.TestCase):
         pending = read("npu-status.yml")
         self.assertIn("pull_request_target", pending["on"])
         self.assertIn("default_branch", pending["jobs"]["pending"]["if"])
-        checkout = pending["jobs"]["pending"]["steps"][0]["with"]
-        self.assertEqual(checkout, {"ref": "${{ github.workflow_sha }}", "persist-credentials": "false"})
+        comments = read("npu-comment.yml")
+        self.assertEqual(set(comments["on"]), {"issue_comment"})
+        self.assertIn("issue.pull_request", comments["jobs"]["dispatch"]["if"])
+        for job in (pending["jobs"]["pending"], comments["jobs"]["dispatch"]):
+            checkout = job["steps"][0]["with"]
+            self.assertEqual(checkout, {"ref": "${{ github.workflow_sha }}", "persist-credentials": "false"})
         for name in ("cpu-ci.yml", "ci-contract.yml"):
             automatic = read(name)
             self.assertIn("pull_request", automatic["on"])
