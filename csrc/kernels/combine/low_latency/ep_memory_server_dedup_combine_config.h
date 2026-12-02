@@ -8,7 +8,7 @@
 
 // Independent of Dispatch. Rebuild Host and kernel together on all ranks.
 #ifndef COMBINE_DEDUP_EP_SERVER_DEDUP_COMBINE_SEND_CORE_NUM
-#define COMBINE_DEDUP_EP_SERVER_DEDUP_COMBINE_SEND_CORE_NUM 32U
+#define COMBINE_DEDUP_EP_SERVER_DEDUP_COMBINE_SEND_CORE_NUM 16U
 #endif
 
 namespace CombineDedup {
@@ -25,6 +25,7 @@ constexpr uint32_t kEpServerDedupCombineUbBytes = 190U * 1024U;
 // reservation. Recv M4/M5 share 240 KiB; M1/M3 retain their budget.
 constexpr uint32_t kEpServerDedupCombineRecvUbBytes = 240U * 1024U;
 constexpr uint32_t kEpServerDedupCombineM4MaxInputLanes = 3U;
+constexpr uint32_t kEpServerDedupCombineM4Fp8MaxInputLanes = 6U;  // Event 7 stays reserved for scan.
 constexpr uint32_t kEpServerDedupCombineM5MaxInputLanes = 7U;  // MTE2_V(7) belongs to probe
 constexpr uint32_t kEpServerDedupCombineM5MaxOutputLanes = 2U;
 constexpr uint32_t kEpServerDedupCombineTableRows = 512U;
@@ -47,7 +48,8 @@ COMBINE_DEDUP_EP_COMBINE_CONSTEXPR uint32_t EpCombineRowUbBytes(uint32_t tokens)
 {
     return 3U * EpCombineAlign(tokens == 0U ? 4U : tokens * 4U, 256U) + EpCombineAlign((tokens + 7U) / 8U + 32U, 256U);
 }
-COMBINE_DEDUP_EP_COMBINE_CONSTEXPR uint32_t EpCombinePayloadLaneCount(uint32_t tokens, uint32_t h)
+COMBINE_DEDUP_EP_COMBINE_CONSTEXPR uint32_t EpCombinePayloadLaneCount(uint32_t tokens, uint32_t h,
+                                                                         bool fp8 = false)
 {
     if (h == 0U || h > kEpServerDedupCombineUbBytes / 2U || tokens > kEpServerDedupCombineMaxTokenNum) {
         return 0U;
@@ -58,7 +60,11 @@ COMBINE_DEDUP_EP_COMBINE_CONSTEXPR uint32_t EpCombinePayloadLaneCount(uint32_t t
     // M1 uses the same input lanes and drains them before M3. Output lanes
     // remain distinct until their MTE3 consumers have completed.
     const uint32_t blocks = (h * 2U + 479U) / 480U;
-    const uint32_t lanes = available / (blocks * (480U + 512U));
+    // M3 converts an FP8 input lane to BF16 via a shared FP32 vector.
+    const uint32_t scratch = fp8 ? EpCombineAlign(h * 4U, 32U) : 0U;
+    const uint32_t rawLane = fp8 ? EpCombineAlign(h, 32U) : 0U;
+    if (scratch >= available) return 0U;
+    const uint32_t lanes = (available - scratch) / (blocks * (480U + 512U) + rawLane);
     return lanes > 8U ? 8U : lanes;
 }
 // Control buffers retain independent storage throughout per-core stage reuse.
@@ -110,7 +116,8 @@ struct EpCombineM45WorkspaceLayout {
     uint32_t totalBytes = 0U;
 };
 COMBINE_DEDUP_EP_COMBINE_CONSTEXPR EpCombineM45WorkspaceLayout EpCombineM45Layout(uint32_t tokens, uint32_t bs,
-                                                                                  uint32_t h, uint32_t k)
+                                                                                  uint32_t h, uint32_t k,
+                                                                                  bool fp8 = false)
 {
     EpCombineM45WorkspaceLayout result{};
     if (tokens > kEpServerDedupCombineMaxTokenNum || bs == 0U || h == 0U ||
@@ -129,7 +136,8 @@ COMBINE_DEDUP_EP_COMBINE_CONSTEXPR EpCombineM45WorkspaceLayout EpCombineM45Layou
     const uint32_t output = ((h * 2U + 479U) / 480U) * 512U;
     if (fixed + input + output > kEpServerDedupCombineRecvUbBytes) return result;
     const uint32_t reads = uint32_t((kEpServerDedupCombineRecvUbBytes - fixed - output) / input);
-    result.inputLanes = reads > kEpServerDedupCombineM4MaxInputLanes ? kEpServerDedupCombineM4MaxInputLanes : reads;
+    const uint32_t maxInputLanes = fp8 ? kEpServerDedupCombineM4Fp8MaxInputLanes : kEpServerDedupCombineM4MaxInputLanes;
+    result.inputLanes = reads > maxInputLanes ? maxInputLanes : reads;
     const uint32_t writes = uint32_t((kEpServerDedupCombineRecvUbBytes - fixed - result.inputLanes * input) / output);
     result.outputLanes = writes > 8U ? 8U : writes;
     result.finalOutputLanes = result.outputLanes > kEpServerDedupCombineM5MaxOutputLanes

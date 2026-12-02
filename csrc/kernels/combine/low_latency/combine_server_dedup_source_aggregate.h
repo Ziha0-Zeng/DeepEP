@@ -13,13 +13,37 @@ using namespace AscendC;
 
 // M5 inherits M4 output slots and their completion events. Metadata/compute/input
 // are handed off after MTE2/Vector completion, while M4 MTE3 may still run.
+// Each 32-byte flag block contributes its first float. Gather those
+// words into vector registers and reduce directly to the scalar result.
+__simd_vf__ inline void SumReadyFlags(__ubuf__ float* out, __ubuf__ float* flags, uint32_t count)
+{
+    constexpr uint32_t lanes = GetVecLen() / sizeof(float);
+    constexpr uint32_t stride = 32U / sizeof(float);
+    auto full = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
+    auto first = Reg::CreateMask<float, Reg::MaskPattern::VL1>();
+    Reg::RegTensor<uint32_t> offsets;
+    Reg::RegTensor<float> sum, gathered, result;
+    Reg::Arange(reinterpret_cast<Reg::RegTensor<int32_t>&>(offsets), 0);
+    Reg::Muls(offsets, offsets, stride, full);
+    Reg::Duplicate(sum, 0.0f, full);
+    uint32_t remaining = count;
+    for (uint32_t block = 0; block < count; block += lanes) {
+        auto valid = Reg::UpdateMask<float>(remaining);
+        Reg::Gather(gathered, flags + block * stride, offsets, valid);
+        Reg::Add<float, Reg::MaskMergeMode::MERGING>(sum, sum, gathered, valid);
+    }
+    Reg::Reduce<Reg::ReduceType::SUM>(result, sum, full);
+    Reg::StoreAlign(out, result, first);
+}
+
 class ServerDedupSourceAggregate {
 public:
     __aicore__ inline void Init(LocalTensor<uint8_t> scratch, GM_ADDR result, GM_ADDR masks, GM_ADDR weights,
                                 GM_ADDR yOut, uint32_t bs, uint32_t h, uint32_t k, uint8_t dtype, uint32_t participant,
                                 uint32_t participants, const EpCombineM45WorkspaceLayout& layout, uint32_t partialTasks,
-                                bool enableDedup)
+                                bool enableDedup, bool packedDirect)
     {
+        packedDirect_ = packedDirect;
         outputBytes_ = layout.outputBytes;
         finalLayout_ = EpCombineM5Layout(layout, partialTasks);
         inputLanes_ = finalLayout_.inputLanes;
@@ -70,18 +94,17 @@ public:
                 Trap();
                 return retiredOutputs_;
             }
-            if (!Probe(token, mask)) {
+            uint32_t fp8Mask = 0U;
+            if (!Probe(token, mask, fp8Mask)) {
                 if (++scan == remaining) scan = 0U;
                 continue;
             }
-            // No further probes after this point: clear every original token's
-            // complete K*N flags, including mask-inactive slots. This source is
-            // independent of the final token's in-flight payload and yOut.
-            if (remaining == 1U) ClearFlags();
+            const bool lastToken = remaining == 1U;
+            if (!packedDirect_ && lastToken) ClearFlags();
             if (dtype_ == DispatchDedup::DISPATCH_DEDUP_DATA_TYPE_FP16)
-                Aggregate<half>(token, mask, completed);
+                Aggregate<half>(token, mask, fp8Mask, completed, lastToken);
             else
-                Aggregate<bfloat16_t>(token, mask, completed);
+                Aggregate<bfloat16_t>(token, mask, fp8Mask, completed, lastToken);
             pending_.SetValue(scan, pending_.GetValue(remaining - 1U));
             --remaining;
             ++completed;
@@ -146,7 +169,7 @@ private:
         SetFlag<E>(7U);
         WaitFlag<E>(7U);
     }
-    __aicore__ inline bool Probe(uint32_t token, uint32_t mask)
+    __aicore__ inline bool Probe(uint32_t token, uint32_t mask, uint32_t& fp8Mask)
     {
         // The previous probe's V_S retired its flag-buffer reader. This UB is
         // independent of payload compute/output, so do not wait for that Vector
@@ -156,9 +179,20 @@ private:
         auto src = resultFlags_[uint64_t(token) * k_ * packetBytes_ / 4U + 120U];
         DataCopy(flags_, src, {uint16_t(flags), 1U, 15U, 0U});
         Sync<HardEvent::MTE2_V>();
-        ReduceSum(probeSum_, flags_, work_, 1U, flags, 1U);
+        if (packedDirect_)
+            SumReadyFlags(reinterpret_cast<__ubuf__ float*>(probeSum_.GetPhyAddr()),
+                          reinterpret_cast<__ubuf__ float*>(flags_.GetPhyAddr()), flags);
+        else
+            ReduceSum(probeSum_, flags_, work_, 1U, flags, 1U);
         Sync<HardEvent::V_S>();
-        return probeSum_.GetValue(0U) == float(expected);
+        if (probeSum_.GetValue(0U) != float(expected)) return false;
+        if (packedDirect_) {
+            for (uint32_t slot = 0; slot < k_; ++slot) {
+                if (((mask >> slot) & 1U) && flags_.GetValue(slot * blocks_ * 8U + 1U) == 2.0f)
+                    fp8Mask |= 1U << slot;
+            }
+        }
+        return true;
     }
     __aicore__ inline void ClearFlags()
     {
@@ -174,7 +208,7 @@ private:
             DataCopyPad(target, flags_, {uint16_t(flags), 32U, 0U, 480U, 0U});
         }
     }
-    __aicore__ inline void Load(uint32_t token, uint32_t k, uint32_t member)
+    __aicore__ inline void Load(uint32_t token, uint32_t k, uint32_t member, uint32_t fp8Mask)
     {
         const uint32_t lane = (inputSequence_ + member) % inputLanes_;
         WaitFlag<HardEvent::V_MTE2>(lane);
@@ -188,31 +222,42 @@ private:
             WaitFlag<HardEvent::V_MTE2>(lane);
             retiredOutputs_ |= retire;
         }
+        const uint32_t count = ((fp8Mask >> k) & 1U) ? (h_ + 479U) / 480U : blocks_;
         DataCopy(inputs_[finalLayout_.inputOffsets[lane] / 2U], result_[(uint64_t(token) * k_ + k) * packetBytes_ / 2U],
-                 {uint16_t(blocks_), 15U, 1U, 0U});
+                 {uint16_t(count), 15U, 1U, 0U});
         SetFlag<HardEvent::MTE2_V>(lane);
     }
     template <class T>
-    __aicore__ inline void Aggregate(uint32_t token, uint32_t mask, uint32_t completed)
+    __aicore__ inline void Aggregate(uint32_t token, uint32_t mask, uint32_t fp8Mask, uint32_t completed, bool lastToken)
     {
         uint32_t nextK = 0U, loaded = 0U;
         for (; nextK < k_ && loaded < inputLanes_; ++nextK)
-            if (!enableDedup_ || ((mask >> nextK) & 1U)) Load(token, nextK, loaded++);
+            if (!enableDedup_ || ((mask >> nextK) & 1U)) Load(token, nextK, loaded++, fp8Mask);
+        // Initial payload reads omit all flag blocks, so they can overlap
+        // clearing those blocks once the final readiness probe has completed.
+        if (packedDirect_ && lastToken) ClearFlags();
         uint32_t member = 0U;
         for (uint32_t k = 0U; k < k_; ++k)
             if (!enableDedup_ || ((mask >> k) & 1U)) {
                 const uint32_t lane = (inputSequence_ + member) % inputLanes_;
                 WaitFlag<HardEvent::MTE2_V>(lane);
-                Cast(cast_, inputs_[finalLayout_.inputOffsets[lane] / 2U].template ReinterpretCast<T>(),
-                     RoundMode::CAST_NONE, h_);
+                auto input = inputs_[finalLayout_.inputOffsets[lane] / 2U];
+                const float weight = weights_.GetValue((token - begin_) * k_ + k);
+                const bool identity = packedDirect_ && weight == 1.0f;
+                auto widened = (identity && member == 0U) ? sum_ : cast_;
+                if ((fp8Mask >> k) & 1U)
+                    Cast(widened, input.ReinterpretCast<fp8_e4m3fn_t>(), RoundMode::CAST_NONE, h_);
+                else
+                    Cast(widened, input.template ReinterpretCast<T>(), RoundMode::CAST_NONE, h_);
                 SetFlag<HardEvent::V_MTE2>(lane);
                 while (enableDedup_ && nextK < k_ && ((mask >> nextK) & 1U) == 0U) ++nextK;
-                if (nextK < k_) Load(token, nextK++, loaded++);
+                if (nextK < k_) Load(token, nextK++, loaded++, fp8Mask);
                 PipeBarrier<PIPE_V>();
-                const float weight = weights_.GetValue((token - begin_) * k_ + k);
-                if (member == 0U)
+                if (identity) {
+                    if (member != 0U) Add(sum_, sum_, cast_, h_);
+                } else if (member == 0U) {
                     Muls(sum_, cast_, weight, h_);
-                else {
+                } else {
                     Muls(product_, cast_, weight, h_);
                     PipeBarrier<PIPE_V>();
                     Add(sum_, sum_, product_, h_);
@@ -231,7 +276,7 @@ private:
         SetFlag<HardEvent::MTE3_V>(outputLane);
     }
 
-    bool enableDedup_ = false;
+    bool enableDedup_ = false, packedDirect_ = false;
     LocalTensor<uint8_t> scratch_;
     LocalTensor<uint32_t> masks_, pending_;
     LocalTensor<float> weights_, flags_, work_, probeSum_, cast_, product_, sum_;

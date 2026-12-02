@@ -577,14 +577,15 @@ class ElasticBuffer:
             raise NotImplementedError("LL combine supports default scheduling and stream options only")
         if (
             not isinstance(x, torch.Tensor)
-            or x.dtype not in (torch.bfloat16, torch.float16)
+            or x.dtype not in (torch.bfloat16, torch.float16, torch.float8_e4m3fn)
             or tuple(x.shape) != (handle.num_expanded_tokens, handle.hidden)
             or not x.is_contiguous()
         ):
-            raise ValueError("LL combine requires contiguous BF16/FP16 expert output matching its handle")
+            raise ValueError("LL combine requires contiguous BF16, FP16 or FP8 E4M3FN expert output matching its handle")
         native, npu = require_native("ElasticBuffer.combine"), npu_api()
         b, k, h, e = handle.num_tokens, handle.num_topk, handle.hidden, handle.num_experts
         dtype = str(x.dtype).removeprefix("torch.")
+        output_dtype = torch.bfloat16 if dtype == "float8_e4m3fn" else x.dtype
         tiling = native.low_latency_combine_tiling(
             runtime.world_size, b, h, k, e, dtype, handle.num_max_tokens_per_rank
         )
@@ -594,11 +595,10 @@ class ElasticBuffer:
             producer = EventHandle()
             with npu.stream(runtime.stream):
                 producer.current_stream_wait()
-                # The LL kernel reads selected valid rows, each with exactly 2H
-                # bytes. Expert storage need not cover logical capacity C_B.
+                # LL reads the rows selected by the dispatch handle.
                 tensors = {
                     "input": x,
-                    "output": torch.empty((b, h), dtype=x.dtype, device=x.device),
+                    "output": torch.empty((b, h), dtype=output_dtype, device=x.device),
                     "destination_index": handle.destination_index,
                     "send_counts": handle.send_counts,
                     "source_weights": handle.source_weights,

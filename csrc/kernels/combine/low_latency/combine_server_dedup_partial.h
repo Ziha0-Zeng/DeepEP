@@ -36,7 +36,9 @@ public:
         blocks_ = (h * 2U + 479U) / 480U;
         packetBytes_ = blocks_ * 512U;
         inputBytes_ = layout.inputBytes;
-        stageStride_ = EpCombineAlign(h * 2U, 512U);
+        fp8_ = dtype == DispatchDedup::DISPATCH_DEDUP_DATA_TYPE_FP8E4M3;
+        expertRowBytes_ = fp8_ ? h : h * 2U;
+        stageStride_ = EpCombineAlign(expertRowBytes_, 512U);
         stageBase_ = window + COMBINE_DEDUP_EP_SERVER_DEDUP_SHARED_DATA_OFFSET + uint64_t(bs) * k * packetBytes_;
         inputLanes_ = layout.inputLanes;
         outputLanes_ = layout.outputLanes;
@@ -55,13 +57,13 @@ public:
         low_ = Allocate<uint16_t>(blocks_ * 480U);
         inputs_ = scratch[layout.inputOffset].ReinterpretCast<uint16_t>();
         outputs_ = scratch[layout.outputOffset];
-        expert_.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(expert));
+        expert_.SetGlobalBuffer(expert);
         table2_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(table2));
         table3_.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(table3));
         types_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(types));
     }
 
-    __aicore__ inline uint32_t Process()
+    __aicore__ inline uint32_t Process(bool reuseRows, LocalTensor<int32_t> selectedRows, uint32_t selected)
     {
         for (uint32_t lane = 0; lane < inputLanes_; ++lane) SetFlag<HardEvent::V_MTE2>(lane);
         uint64_t flagMask[2] = {0xffU, 0U};
@@ -72,15 +74,35 @@ public:
         PipeBarrier<PIPE_V>();
         const uint32_t servers = uint32_t(args_->rankSize) / 8U;
         const uint32_t ownServer = uint32_t(args_->rank) / 8U;
+        // With two servers, dispatch creates type-2 rows only for the other server.
+        // Scan it once and validate that every type-2 row belongs to it.
+        const bool singleRemote = fp8_ && servers == 2U;
+        const uint32_t rounds = singleRemote ? 1U : servers;
         uint32_t owner = 0U, completed = 0U;
-        for (uint32_t step = 1U; step <= servers; ++step) {
-            const uint32_t count = SelectServer(ServerDedupHalfOrder(servers, ownServer, step - 1U), owner, step == 1U);
+        for (uint32_t step = 1U; step <= rounds; ++step) {
+            const uint32_t server = singleRemote ? 1U - ownServer : ServerDedupHalfOrder(servers, ownServer, step - 1U);
+            uint32_t count = 0U;
+            if (reuseRows) {
+                // Keep only the rows owned by this AIV. M4 compute can then
+                // reclaim the M1 type, index and selected-row storage.
+                const uint32_t localCore = GetBlockIdx() - kEpServerDedupCombineSendCoreNum;
+                for (uint32_t task = localCore; task < selected; task += kEpServerDedupCombineRecvCoreNum)
+                    rows_.SetValue(count++, selectedRows.GetValue(task));
+            } else {
+                count = singleRemote ? SelectRemote(owner) : SelectServer(server, owner, step == 1U);
+            }
             for (uint32_t task = 0; task < count; ++task) {
                 const uint32_t row = uint32_t(rows_.GetValue(task));
                 LoadTask(row);
                 const uint32_t source = uint32_t(table2Ub_.GetValue(0U));
                 const uint32_t token = uint32_t(table2Ub_.GetValue(1U));
                 const uint32_t topk = uint32_t(table2Ub_.GetValue(2U));
+                // For two servers, the compact scan selects only by row type.
+                // Validate the source rank of each owned row when loading it.
+                if (singleRemote && source / 8U != server) {
+                    Trap();
+                    return completed;
+                }
                 const uint32_t members = table3Ub_.GetValue(0U);  // full uint32 N, not uint16
                 if (members == 0U || members >= k_) {
                     Trap();
@@ -116,6 +138,36 @@ private:
         SetFlag<E>(id);
         WaitFlag<E>(id);
     }
+    __aicore__ inline uint32_t SelectRemote(uint32_t& owner)
+    {
+        uint32_t count = 0U;
+        const uint32_t localCore = GetBlockIdx() - kEpServerDedupCombineSendCoreNum;
+        const uint32_t vectorBytes = EpCombineAlign(scanRows_ * 4U, 256U);
+        auto types = scan_.ReinterpretCast<int32_t>();
+        auto indices = scan_[vectorBytes].ReinterpretCast<int32_t>();
+        auto selectedRows = scan_[2U * vectorBytes].ReinterpretCast<int32_t>();
+        auto mask = scan_[3U * vectorBytes];
+        for (uint32_t begin = 0U; begin < tokens_; begin += scanRows_) {
+            const uint32_t span = tokens_ - begin < scanRows_ ? tokens_ - begin : scanRows_;
+            SetFlag<HardEvent::V_MTE2>(7U);
+            WaitFlag<HardEvent::V_MTE2>(7U);
+            DataCopyPad(types, types_[begin], {1U, span * 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0});
+            SetFlag<HardEvent::MTE2_V>(7U);
+            WaitFlag<HardEvent::MTE2_V>(7U);
+            Compares(mask, types, int32_t(2), CMPMODE::EQ, (span + 63U) / 64U * 64U);
+            CreateVecIndex(indices, int32_t(begin), span);
+            PipeBarrier<PIPE_V>();
+            uint64_t selected = 0U;
+            GatherMask(selectedRows, indices, mask.ReinterpretCast<uint32_t>(), true, span,
+                       {1U, 1U, 0U, 0U}, selected);
+            Sync<HardEvent::V_S>();
+            const uint32_t first = ServerDedupFirstOwned(localCore, owner, kEpServerDedupCombineRecvCoreNum);
+            owner = (owner + uint32_t(selected)) % kEpServerDedupCombineRecvCoreNum;
+            for (uint32_t task = first; task < uint32_t(selected); task += kEpServerDedupCombineRecvCoreNum)
+                rows_.SetValue(count++, selectedRows.GetValue(task));
+        }
+        return count;
+    }
     __aicore__ inline uint32_t SelectServer(uint32_t server, uint32_t& owner, bool validateRanks)
     {
         uint32_t count = 0U;
@@ -131,7 +183,7 @@ private:
             const uint32_t span = tokens_ - begin < scanRows_ ? tokens_ - begin : scanRows_;
             // The scan aliases low_ and table caches. Retire their Vector users
             // before MTE2 overwrites them; output slots remain independent/live.
-            // Input lanes 0..2 keep seeded V_MTE2 events live. Use a distinct
+            // Input lanes keep seeded V_MTE2 events live. Use a distinct
             // event in this direction for phase scratch, never FetchEventID(0).
             SetFlag<HardEvent::V_MTE2>(7U);
             WaitFlag<HardEvent::V_MTE2>(7U);
@@ -148,9 +200,10 @@ private:
             PipeBarrier<PIPE_V>();
             CreateVecIndex(indices, int32_t(begin), span);
             PipeBarrier<PIPE_V>();
+            uint64_t typed = 0U;
             if (validateRanks) {
-                uint64_t typed = 0U, valid = 0U;
                 GatherMask(table, indices, typeMask.ReinterpretCast<uint32_t>(), true, span, {1U, 1U, 0U, 0U}, typed);
+                uint64_t valid = 0U;
                 ServerDedupRankMask(mask, upper, ranks, 0, int32_t(args_->rankSize), span);
                 And(mask.ReinterpretCast<uint16_t>(), mask.ReinterpretCast<uint16_t>(),
                     typeMask.ReinterpretCast<uint16_t>(), int32_t((span + 15U) / 16U));
@@ -188,22 +241,19 @@ private:
     {
         const uint32_t lane = (inputSequence_ + member) % inputLanes_;
         WaitFlag<HardEvent::V_MTE2>(lane);
-        GlobalTensor<uint16_t> data;
+        GlobalTensor<uint8_t> data;
         if (member == 0U) {
-            data = expert_[uint64_t(row) * h_];
-            DataCopyPad(inputs_[lane * inputBytes_ / 2U], data, {1U, h_ * 2U, 0U, 0U, 0U},
-                        {false, 0U, 0U, uint16_t(0)});
+            data = expert_[uint64_t(row) * expertRowBytes_];
         } else {
             const uint32_t packed = table3Ub_.GetValue(member * 2U);
             const uint32_t expert = packed & 0xffffU, q = packed >> 16U;
             const uint32_t memberRank = expert / localExperts_, localExpert = expert % localExperts_;
             const uint64_t slot =
                 (((uint64_t(source) + memberRank) % uint32_t(args_->rankSize)) * localExperts_ + localExpert) * bs_ + q;
-            data.SetGlobalBuffer(
-                reinterpret_cast<__gm__ uint16_t*>(args_->peerMems[memberRank] + stageBase_ + slot * stageStride_));
-            DataCopyPad(inputs_[lane * inputBytes_ / 2U], data, {1U, h_ * 2U, 0U, 0U, 0U},
-                        {false, 0U, 0U, uint16_t(0)});
+            data.SetGlobalBuffer(args_->peerMems[memberRank] + stageBase_ + slot * stageStride_);
         }
+        auto input = inputs_[lane * inputBytes_ / 2U].ReinterpretCast<uint8_t>();
+        DataCopyPad(input, data, {1U, expertRowBytes_, 0U, 0U, 0U}, {false, 0U, 0U, uint8_t(0)});
         SetFlag<HardEvent::MTE2_V>(lane);
     }
     template <class T>
@@ -216,7 +266,12 @@ private:
             const uint32_t lane = (inputSequence_ + member) % inputLanes_;
             const float weight = weights.GetValue(member * 2U + 1U);
             WaitFlag<HardEvent::MTE2_V>(lane);
-            Cast(cast_, inputs_[lane * inputBytes_ / 2U].template ReinterpretCast<T>(), RoundMode::CAST_NONE, h_);
+            auto input = inputs_[lane * inputBytes_ / 2U];
+            if (fp8_) {
+                Cast(cast_, input.ReinterpretCast<fp8_e4m3fn_t>(), RoundMode::CAST_NONE, h_);
+            } else {
+                Cast(cast_, input.template ReinterpretCast<T>(), RoundMode::CAST_NONE, h_);
+            }
             SetFlag<HardEvent::V_MTE2>(lane);
             // Prefetch may reuse this input after Cast, independent of weighted
             // accumulation and the previous token's outstanding partial send.
@@ -260,13 +315,15 @@ private:
     LocalTensor<uint32_t> table3Ub_;
     LocalTensor<float> cast_, product_, sum_;
     LocalTensor<uint16_t> low_, inputs_;
-    GlobalTensor<uint16_t> expert_;
+    GlobalTensor<uint8_t> expert_;
     GlobalTensor<int32_t> table2_, types_;
     GlobalTensor<uint32_t> table3_;
     uint32_t used_ = 0, tokens_ = 0, bs_ = 0, h_ = 0, k_ = 0, localExperts_ = 0, dtype_ = 0;
     uint32_t blocks_ = 0, packetBytes_ = 0, inputBytes_ = 0, inputLanes_ = 0, outputLanes_ = 0;
     uint32_t inputSequence_ = 0, scanRows_ = 0;
     uint64_t stageStride_ = 0, stageBase_ = 0, window_ = 0;
+    uint32_t expertRowBytes_ = 0;
+    bool fp8_ = false;
 };
 }  // namespace CombineDedup
 #endif

@@ -129,7 +129,9 @@ void bind_low_latency(py::module_& module)
     module.def("low_latency_combine_tiling",
                [](int p, int b, int h, int k, int e, const std::string& dtype, int num_max_tokens_per_rank) {
                    CombineDedup::Layout plan{};
-                   if ((dtype != "bfloat16" && dtype != "float16") || !CombineDedup::BuildLayout(p, b, h, k, e, plan)) {
+                   const bool fp8 = dtype == "float8_e4m3fn";
+                   if ((!fp8 && dtype != "bfloat16" && dtype != "float16") ||
+                       !CombineDedup::BuildLayout(p, b, h, k, e, plan, fp8)) {
                        throw std::invalid_argument("LL combine exceeds dtype, topology, UB or workspace limits");
                    }
                    CombineDedup::EpServerDedupCombineTilingData data{};
@@ -186,9 +188,10 @@ void bind_low_latency(py::module_& module)
                                          const std::string& dtype, uintptr_t stream_address) {
         if (session.combine_only()) throw std::invalid_argument("LL requires a dense-channel Session");
         CombineDedup::Layout plan{};
+        const bool fp8 = dtype == "float8_e4m3fn";
         if (!stream_address || session.capacity() != DispatchDedup::kEpServerDedupPeerBytes ||
-            (dtype != "bfloat16" && dtype != "float16") ||
-            !CombineDedup::BuildLayout(session.world(), b, h, k, e, plan)) {
+            (!fp8 && dtype != "bfloat16" && dtype != "float16") ||
+            !CombineDedup::BuildLayout(session.world(), b, h, k, e, plan, fp8)) {
             throw std::invalid_argument("Invalid LL combine dtype, shape, workspace or stream");
         }
         const int64_t c = plan.capacityRows;
@@ -208,7 +211,7 @@ void bind_low_latency(py::module_& module)
         args.tokenType = get("token_type", {c}, "int32");
         args.relayReadIndex = get("relay_read_index", {c, k, 2}, "int32");
         args.sourceMask = get("source_mask", {b}, "int32");
-        args.yOut = get("output", {b, h}, dtype.c_str());
+        args.yOut = get("output", {b, h}, fp8 ? "bfloat16" : dtype.c_str());
         args.tilingData = get("tiling", {sizeof(CombineDedup::EpServerDedupCombineTilingData)}, "uint8");
         session.workspace();
         py::gil_scoped_release release;

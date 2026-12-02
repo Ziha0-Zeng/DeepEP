@@ -35,6 +35,9 @@ public:
         bs_ = bs;
         experts_ = experts;
         dtype_ = dtype;
+        fp8_ = dtype == DispatchDedup::DISPATCH_DEDUP_DATA_TYPE_FP8E4M3;
+        expertRowBytes_ = fp8_ ? h : h * 2U;
+        packedDirect_ = fp8_ && enableDedup && args_->rankSize == 16;
         expertAddr_ = expertOut;
         tableAddr_ = assistInfoForCombine;
         relayAddr_ = relayReadIndex;
@@ -62,8 +65,8 @@ public:
             return;
         }
         tokens_ = uint32_t(tokens);
-        lanes_ = EpCombinePayloadLaneCount(tokens_, h_);
-        workspace_ = EpCombineM45Layout(tokens_, bs_, h_, topK_);
+        lanes_ = EpCombinePayloadLaneCount(tokens_, h_, fp8_ && !packedDirect_);
+        workspace_ = EpCombineM45Layout(tokens_, bs_, h_, topK_, fp8_);
         if (lanes_ == 0U || workspace_.inputLanes == 0U) {
             Trap();
             return;
@@ -74,12 +77,12 @@ public:
         resultStride_ = blocks_ * 512U;
         window_ = (uint64_t(magic) % 2U) * DispatchDedup::kEpServerDedupWindowBytes;
         control_ = window_ + COMBINE_DEDUP_EP_SERVER_DEDUP_COMBINE_CONTROL_OFFSET;
-        stageStride_ = (uint64_t(h_) * 2U + 511U) / 512U * 512U;
+        stageStride_ = EpCombineAlign(expertRowBytes_, 512U);
         stageBase_ = window_ + COMBINE_DEDUP_EP_SERVER_DEDUP_SHARED_DATA_OFFSET + uint64_t(bs) * topK * resultStride_;
-        expert_.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(expertOut));
+        expert_.SetGlobalBuffer(expertOut);
         table_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(assistInfoForCombine));
         types_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(tokenType));
-        stage_.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(args_->peerMems[args_->rank] + stageBase_));
+        stage_.SetGlobalBuffer(args_->peerMems[args_->rank] + stageBase_);
         preparePublish_ = Allocate<float>(256U);
         prepareInput_ = Allocate<float>(2304U);
         prepareWork_ = Allocate<float>(512U);
@@ -97,6 +100,11 @@ public:
         tableUb_ = Allocate<int32_t>(kEpServerDedupCombineTableRows * 12U);
         payloadUb_ = Allocate<uint16_t>(lanes_ * laneBytes_);
         resultUb_ = Allocate<uint8_t>(lanes_ * resultStride_);
+        if (fp8_ && !packedDirect_ && core_ < kEpServerDedupCombineSendCoreNum) {
+            fp8LaneBytes_ = EpCombineAlign(h_, 32U);
+            fp8Input_ = Allocate<uint8_t>(lanes_ * fp8LaneBytes_);
+            fp8Cast_ = Allocate<float>(EpCombineAlign(h_ * 4U, 32U));
+        }
     }
 
     __aicore__ inline void Process()
@@ -108,8 +116,11 @@ public:
                     NotifyServerCard();
                     // Notification has been issued; do not add an MTE3 drain.
                 }
+                const bool reuseRows = packedDirect_ && tokens_ != 0U &&
+                                       workspace_.phaseOffset >= 3U * EpCombineAlign(tokens_ * 4U, 256U);
+                if (reuseRows) PreparePartialRows();
                 WaitServerReady();
-                ReturnPartialTokens();
+                ReturnPartialTokens(reuseRows);
                 const uint32_t retiredOutputs = AggregateSourceTokens();
                 DrainSharedOutputs(retiredOutputs);
             } else {
@@ -146,7 +157,7 @@ private:
                        args_->peerMems[args_->rank] + window_ + COMBINE_DEDUP_EP_SERVER_DEDUP_SHARED_DATA_OFFSET,
                        masksAddr_, weightsAddr_, outputAddr_, bs_, h_, topK_, dtype_,
                        core_ - kEpServerDedupCombineSendCoreNum, kEpServerDedupCombineRecvCoreNum, workspace_,
-                       partialTasks_, enableDedup_);
+                       partialTasks_, enableDedup_, packedDirect_);
         return aggregate.Process();
     }
     __aicore__ inline void DrainSharedOutputs(uint32_t retiredOutputs = 0U)
@@ -204,22 +215,31 @@ private:
             const uint32_t slot = uint32_t(tableUb_.GetValue((row - cacheBegin) * 3U));
             const uint32_t lane = task % lanes_;
             WaitFlag<HardEvent::MTE3_MTE2>(lane);
-            auto payload = payloadUb_[lane * laneBytes_ / 2U];
-            DataCopyPad(payload, expert_[uint64_t(row) * h_], {1U, h_ * 2U, 0U, 0U, 0U}, {false, 0U, 0U, uint16_t(0)});
+            auto payload = payloadUb_[lane * laneBytes_ / 2U].ReinterpretCast<uint8_t>();
+            DataCopyPad(payload, expert_[uint64_t(row) * expertRowBytes_], {1U, expertRowBytes_, 0U, 0U, 0U},
+                        {false, 0U, 0U, uint8_t(0)});
             SetFlag<HardEvent::MTE2_MTE3>(lane);
             WaitFlag<HardEvent::MTE2_MTE3>(lane);
-            DataCopyPad(stage_[uint64_t(slot) * stageStride_ / 2U], payload, {1U, h_ * 2U, 0U, 0U, 0U});
+            DataCopyPad(stage_[uint64_t(slot) * stageStride_], payload, {1U, expertRowBytes_, 0U, 0U, 0U});
             SetFlag<HardEvent::MTE3_MTE2>(lane);
         }
         // Also consumes seeded, unused lane events. All stage stores complete
         // before publication; individual tokens never wait immediately after store.
         for (uint32_t lane = 0; lane < lanes_; ++lane) WaitFlag<HardEvent::MTE3_MTE2>(lane);
-        Duplicate<float>(preparePublish_, 0.0f, 64U);
-        Sync<HardEvent::V_S>();
-        for (uint32_t j = 0; j < 8U; ++j) preparePublish_.SetValue(j * 8U, 1.0f);
-        Sync<HardEvent::S_MTE3>();
+        FillReadyFlags(preparePublish_, 8U);
+        Sync<HardEvent::V_MTE3>();
         auto done = Control(args_->rank, COMBINE_DEDUP_EP_SERVER_DEDUP_COMBINE_PREPARE_DONE_OFFSET);
         DataCopyPad(done[core_ * 8U], preparePublish_, {8U, 32U, 0U, 2016U, 0U});
+    }
+    // M1 has finished reading its compacted list. Reuse the type and index
+    // vectors it loaded to compact type-2 rows while peers publish readiness.
+    __aicore__ inline void PreparePartialRows()
+    {
+        Compares(maskUb_, typeUb_, int32_t(2), CMPMODE::EQ, (tokens_ + 63U) / 64U * 64U);
+        PipeBarrier<PIPE_V>();
+        GatherMask(packedUb_, indexUb_, maskUb_.ReinterpretCast<uint32_t>(), true, tokens_, {1U, 1U, 0U, 0U},
+                   selected_);
+        Sync<HardEvent::V_S>();
     }
     __aicore__ inline void CacheTableRows(uint32_t row, uint32_t start, uint32_t task, uint32_t count,
                                           uint32_t& cacheBegin, uint32_t& cacheEnd)
@@ -306,6 +326,7 @@ private:
         const uint32_t servers = uint32_t(args_->rankSize) / 8U;
         const uint32_t ownServer = uint32_t(args_->rank) / 8U;
         uint32_t owner = 0U, sendSequence = 0U;
+        const uint32_t dataBlocks = packedDirect_ ? (h_ + 479U) / 480U : blocks_;
         uint64_t flagMask[2] = {0xffU, 0U};
         for (uint32_t lane = 0; lane < lanes_; ++lane) {
             // The entire 32B Flag is initialized once and is not touched by Copy.
@@ -315,6 +336,20 @@ private:
             SetFlag<HardEvent::MTE3_V>(lane);
         }
         PipeBarrier<PIPE_V>();
+        if (packedDirect_) {
+            // The second word marks FP8 direct payloads; the first remains the ready flag.
+            uint64_t tagMask[2] = {0x02U, 0U};
+            uint64_t readyMask[2] = {0x01U, 0U};
+            const float firstReady = float(1U + blocks_ - dataBlocks);
+            for (uint32_t lane = 0; lane < lanes_; ++lane) {
+                auto header = resultUb_[lane * resultStride_].ReinterpretCast<float>()[120U];
+                Duplicate<float>(header, 2.0f, tagMask, 1U, 1U, 16U);
+                // The first block accounts for the unused tail blocks.
+                // Summing the ready words yields the same total as a BF16 slot.
+                Duplicate<float>(header, firstReady, readyMask, 1U, 1U, 16U);
+            }
+            PipeBarrier<PIPE_V>();
+        }
         for (uint32_t step = 1U; step <= servers; ++step) {
             const uint32_t count = SelectDirectServer(ServerDedupHalfOrder(servers, ownServer, step - 1U));
             const uint32_t first = ServerDedupFirstOwned(core_, owner, kEpServerDedupCombineSendCoreNum);
@@ -332,19 +367,27 @@ private:
                 // Input lifetime ends after Vector has consumed its last block.
                 WaitFlag<HardEvent::V_MTE2>(lane);
                 auto input = payloadUb_[lane * laneBytes_ / 2U];
-                DataCopyPad(input, expert_[uint64_t(row) * h_], {1U, h_ * 2U, 0U, 0U, 0U},
-                            {false, 0U, 0U, uint16_t(0)});
+                auto raw = fp8_ && !packedDirect_ ? fp8Input_[lane * fp8LaneBytes_]
+                                                  : input.ReinterpretCast<uint8_t>();
+                DataCopyPad(raw, expert_[uint64_t(row) * expertRowBytes_], {1U, expertRowBytes_, 0U, 0U, 0U},
+                            {false, 0U, 0U, uint8_t(0)});
                 SetFlag<HardEvent::MTE2_V>(lane);
                 WaitFlag<HardEvent::MTE2_V>(lane);
                 // Output lifetime ends only after the previous send has read it.
                 WaitFlag<HardEvent::MTE3_V>(lane);
                 auto output = resultUb_[lane * resultStride_];
+                if (fp8_ && !packedDirect_) {
+                    // Convert when the peer consumes a BF16 direct payload.
+                    Cast(fp8Cast_, raw.ReinterpretCast<fp8_e4m3fn_t>(), RoundMode::CAST_NONE, h_);
+                    PipeBarrier<PIPE_V>();
+                    Cast(input.ReinterpretCast<bfloat16_t>(), fp8Cast_, RoundMode::CAST_RINT, h_);
+                    PipeBarrier<PIPE_V>();
+                }
                 auto dstWords = output.ReinterpretCast<int32_t>();
                 auto srcWords = input.ReinterpretCast<int32_t>();
                 // Same nonquantized vector packing as Dispatch, without its tail.
-                // Input UB covers blocks_*480B even though GM reads exactly 2H.
-                Copy(dstWords, srcWords, uint64_t(64U), uint8_t(blocks_), {1U, 1U, 16U, 15U});
-                Copy(dstWords[64U], srcWords[64U], uint64_t(56U), uint8_t(blocks_), {1U, 1U, 16U, 15U});
+                Copy(dstWords, srcWords, uint64_t(64U), uint8_t(dataBlocks), {1U, 1U, 16U, 15U});
+                Copy(dstWords[64U], srcWords[64U], uint64_t(56U), uint8_t(dataBlocks), {1U, 1U, 16U, 15U});
                 SetFlag<HardEvent::V_MTE2>(lane);
                 SetFlag<HardEvent::V_MTE3>(lane);
                 WaitFlag<HardEvent::V_MTE3>(lane);
@@ -352,7 +395,7 @@ private:
                 destination.SetGlobalBuffer(args_->peerMems[source] + window_ +
                                             COMBINE_DEDUP_EP_SERVER_DEDUP_SHARED_DATA_OFFSET +
                                             (uint64_t(token) * topK_ + topk) * resultStride_);
-                DataCopy(destination, output, resultStride_);
+                DataCopy(destination, output, dataBlocks * 512U);
                 SetFlag<HardEvent::MTE3_V>(lane);
             }
             // No server fence: the next scan can overlap pending output DMA.
@@ -363,7 +406,7 @@ private:
             WaitFlag<HardEvent::MTE3_V>(lane);
         }
     }
-    __aicore__ inline void ReturnPartialTokens()
+    __aicore__ inline void ReturnPartialTokens(bool reuseRows)
     {
         // M1 payload lanes are retired; complete this core's M2 publications
         // before reusing scratch. Independent control buffers remain resident.
@@ -374,7 +417,7 @@ private:
         partial.Init(args_, &pipe_, arena_.Get<uint8_t>()[kEpServerDedupCombineResidentUbBytes], expertAddr_,
                      tableAddr_, relayAddr_, typesAddr_, tokens_, bs_, h_, topK_, experts_, dtype_, window_,
                      workspace_);
-        partialTasks_ = partial.Process();
+        partialTasks_ = partial.Process(reuseRows, packedUb_, uint32_t(selected_));
         // Retire only input and Vector users before scalar metadata reuse.
         // M4 output slots and MTE3_V events stay live for M5's per-slot waits.
         Sync<HardEvent::MTE2_S>();
@@ -384,14 +427,27 @@ private:
                                      LocalTensor<float> sum, uint32_t flags)
     {
         while (true) {
-            // The previous reduction has completed before MTE2 overwrites input.
-            Sync<HardEvent::V_MTE2>();
+            // V_S at the end of each probe retires the only Vector
+            // consumer of this dedicated buffer before the next MTE2 copy.
             DataCopyPad(input, gm, {1U, flags * 32U, 0U, 0U, 0U}, {false, 0U, 0U, 0.0f});
             Sync<HardEvent::MTE2_V>();
-            ReduceSum<float>(sum, input, work, 1U, flags, 1U);
+            if (packedDirect_)
+                SumReadyFlags(reinterpret_cast<__ubuf__ float*>(sum.GetPhyAddr()),
+                              reinterpret_cast<__ubuf__ float*>(input.GetPhyAddr()), flags);
+            else
+                ReduceSum<float>(sum, input, work, 1U, flags, 1U);
             Sync<HardEvent::V_S>();
             if (sum.GetValue(0U) == float(flags)) return;
         }
+    }
+    // Every 32-byte notification block contains one float flag followed by
+    // zeros. Publish the identical bytes without Scalar storing each flag.
+    __aicore__ inline void FillReadyFlags(LocalTensor<float> buffer, uint8_t blocks)
+    {
+        Duplicate<float>(buffer, 0.0f, uint32_t(blocks) * 8U);
+        PipeBarrier<PIPE_V>();
+        uint64_t first[2] = {1U, 0U};
+        Duplicate<float>(buffer, 1.0f, first, blocks, 1U, 1U);
     }
     __aicore__ inline void NotifyServerCard()
     {
@@ -399,11 +455,8 @@ private:
                             COMBINE_DEDUP_EP_SERVER_DEDUP_COMBINE_PREPARE_DONE_OFFSET + uint64_t(core_ - 56U) * 2048U);
         WaitFlags(done, prepareInput_, prepareWork_, prepareSum_, 64U);
         Duplicate<float>(prepareZero_, 0.0f, 512U);
-        Duplicate<float>(notifyUb_, 0.0f, kEpServerDedupCombineRecvCoreNum * 8U);
-        Sync<HardEvent::V_S>();
-        for (uint32_t r = 0; r < kEpServerDedupCombineRecvCoreNum; ++r) notifyUb_.SetValue(r * 8U, 1.0f);
+        FillReadyFlags(notifyUb_, uint8_t(kEpServerDedupCombineRecvCoreNum));
         Sync<HardEvent::V_MTE3>();
-        Sync<HardEvent::S_MTE3>();
         DataCopyPad(done, prepareZero_, {1U, 2048U, 0U, 0U, 0U});
         const uint32_t target = uint32_t(args_->rank) / 8U * 8U + core_ - 56U;
         auto ready = Control(target, COMBINE_DEDUP_EP_SERVER_DEDUP_COMBINE_SERVER_READY_OFFSET);
@@ -432,16 +485,18 @@ private:
     GM_ADDR weightsAddr_ = nullptr;
     GM_ADDR masksAddr_ = nullptr;
     GM_ADDR outputAddr_ = nullptr;
-    bool enableDedup_ = false;
+    bool enableDedup_ = false, fp8_ = false, packedDirect_ = false;
     uint32_t bs_ = 0, experts_ = 0;
     uint8_t dtype_ = 0;
     uint32_t core_ = 0, h_ = 0, topK_ = 0, blocks_ = 0, resultStride_ = 0, tokens_ = 0, lanes_ = 0, laneBytes_ = 0,
              usedBytes_ = 0;
     uint64_t selected_ = 0, window_ = 0, control_ = 0, stageBase_ = 0, stageStride_ = 0;
-    GlobalTensor<uint16_t> expert_, stage_;
+    uint32_t expertRowBytes_ = 0, fp8LaneBytes_ = 0;
+    GlobalTensor<uint8_t> expert_, stage_;
     GlobalTensor<int32_t> table_, types_;
     LocalTensor<int32_t> typeUb_, indexUb_, packedUb_, tableUb_;
-    LocalTensor<uint8_t> maskUb_, resultUb_;
+    LocalTensor<uint8_t> maskUb_, resultUb_, fp8Input_;
+    LocalTensor<float> fp8Cast_;
     LocalTensor<uint16_t> payloadUb_;
     LocalTensor<float> preparePublish_, prepareInput_, prepareWork_, prepareSum_, prepareZero_;
     LocalTensor<float> readyInput_, readyWork_, readySum_, readyZero_, notifyUb_;

@@ -119,7 +119,7 @@ LL 同样可以使用显式 `rank/world_size`，并设置 `num_bytes=8 << 30`，
 
 FP8 输出为 payload 与同 dtype scales 的元组。LL 的 `expert_recv_counts`、`num_unaligned_recv_tokens_per_expert`、`psum_num_recv_tokens_per_expert` 均为 `None`；内部 kernel 计数不属于可读取的公开专家计数接口。未使用行或槽位不承诺为零或 -1，不得把容量缓冲区的全部行当作有效专家输入。
 
-combine 接受与 handle 行数一致的连续 BF16/FP16 专家输出，返回 `(out, None, event)`，out 为同 dtype `[B,H]`。精确 R 路径无需扩容至 C；FP8 dispatch 后的专家输出仍须为 BF16/FP16。
+combine 接受与 handle 行数一致的连续 BF16、FP16 或 FP8 E4M3FN 专家输出张量，返回 `(out, None, event)`，形状为 `[B,H]`。BF16/FP16 输入输出同 dtype。FP8 输入按张量值处理，机内暂存保留 FP8。两台服务器的 dedup 路径中，M3 直返使用 FP8 短包，M4 回传的加权部分和与最终输出使用 BF16。此性能构建的 LL Combine 默认使用 16 个发送核和 48 个接收核。精确 R 路径无需扩容至 C。
 
 LL handle 的 combine 沿用 LL 路径。设备用例见 [LL 系统测试](../tests/elastic/test_ep_low_latency.py)。
 

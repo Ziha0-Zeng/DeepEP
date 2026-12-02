@@ -25,7 +25,7 @@ from datetime import datetime, timedelta
 __test__ = False
 
 
-MATRIX_FIELDS = ("num_tokens", "dtype", "num_experts", "hidden", "num_topk", "do_cpu_sync", "fp8_scale_dtype")
+MATRIX_FIELDS = ("num_tokens", "dtype", "num_experts", "hidden", "num_topk", "do_cpu_sync", "fp8_scale_dtype", "combine_dtype")
 
 
 class MatrixValues(argparse.Action):
@@ -45,8 +45,13 @@ def matrix_cases(args):
         yield case
 
 
+def combine_dtype(args):
+    mode = getattr(args, "combine_dtype", "auto")
+    return ("fp16" if args.dtype == "fp16" else "bf16") if mode == "auto" else mode
+
+
 def case_config(args, m):
-    return {
+    config = {
         "B": args.num_tokens,
         "M": m,
         "H": args.hidden,
@@ -56,6 +61,9 @@ def case_config(args, m):
         "do_cpu_sync": bool(args.do_cpu_sync),
         "fp8_scale_dtype": args.fp8_scale_dtype,
     }
+    if getattr(args, "combine_dtype", "auto") != "auto":
+        config["combine_dtype"] = combine_dtype(args)
+    return config
 
 
 def validate_native_cases(native, cases, world):
@@ -67,7 +75,8 @@ def validate_native_cases(native, cases, world):
             if native.low_latency_layout(*shape, dtype) is None:
                 raise ValueError("dispatch layout rejected")
             native.low_latency_combine_tiling(
-                *shape, "float16" if case.dtype == "fp16" else "bfloat16", validate_args(case, world)
+                *shape, {"bf16": "bfloat16", "fp16": "float16", "fp8": "float8_e4m3fn"}[combine_dtype(case)],
+                validate_args(case, world)
             )
         except (ValueError, RuntimeError) as exc:
             raise ValueError(
@@ -104,6 +113,9 @@ def make_parser():
     parser.add_argument("--num-topk", nargs="+", action=MatrixValues, type=int, default=8)
     parser.add_argument("--num-experts", nargs="+", action=MatrixValues, type=int, default=128)
     parser.add_argument("--dtype", nargs="+", action=MatrixValues, choices=("bf16", "fp16", "fp8"), default="bf16")
+    parser.add_argument("--combine-dtype", nargs="+", action=MatrixValues,
+                        choices=("auto", "bf16", "fp16", "fp8"), default="auto",
+                        help="Expert output transmitted to combine; FP8 E4M3FN returns BF16")
     parser.add_argument(
         "--fp8-scale-dtype",
         nargs="+",
@@ -446,7 +458,7 @@ def fp8_scales(sources, tokens, hidden, scale_dtype):
     return bits.to(torch.int32).contiguous().view(torch.float32)
 
 
-def expected_combine(routes, rank, hidden, dtype, fp32_scales=False):
+def expected_combine(routes, rank, hidden, dtype, fp32_scales=False, fp8_combine=False):
     import torch
 
     b, k = len(routes[rank]), len(routes[rank][0])
@@ -459,6 +471,8 @@ def expected_combine(routes, rank, hidden, dtype, fp32_scales=False):
             expert = routes[rank][token][slot]
             if expert >= 0:
                 expert_value = (x[token] * ((expert % 4 + 1) / 4) + (expert % 3 - 1) / 8).to(dtype).float()
+                if fp8_combine:
+                    expert_value = expert_value.to(torch.float8_e4m3fn).float()
                 expected[token] += expert_value * ((slot + 1) / 32)
     return expected.to(dtype)
 
@@ -786,14 +800,23 @@ def run_case(buffer, args, rank, world, m, mode):
         completion_boundary(args)
         progress("complete")
         return result
-    expert_output = prepare_experts(recv, counts, rank, args.num_experts, world, expert_dtype)
+    mode_dtype = combine_dtype(args)
+    combine_output_dtype = torch.float16 if mode_dtype == "fp16" else torch.bfloat16
+    fp8_combine = mode_dtype == "fp8"
+
+    def expert_input(received):
+        output = prepare_experts(received, counts, rank, args.num_experts, world, combine_output_dtype)
+        return output.to(torch.float8_e4m3fn) if fp8_combine else output
+
+    expert_output = expert_input(recv)
     expected = (
         expected_combine(
             routes,
             rank,
             args.hidden,
-            expert_dtype,
+            combine_output_dtype,
             fp32_scales=args.dtype == "fp8" and args.fp8_scale_dtype == "float32",
+            fp8_combine=fp8_combine,
         )
         if not args.skip_check
         else None
@@ -808,17 +831,26 @@ def run_case(buffer, args, rank, world, m, mode):
         trace_call(args, "device.synchronize", torch.npu.synchronize)
 
         def check_combine():
-            if returned_weights is not None or tuple(out.shape) != (args.num_tokens, args.hidden):
+            if (returned_weights is not None or tuple(out.shape) != (args.num_tokens, args.hidden)
+                    or out.dtype != combine_output_dtype):
                 raise AssertionError("LL combine public outputs differ from the contract")
             if expected is not None:
                 torch.testing.assert_close(
                     out.cpu(),
                     expected,
-                    rtol=0.01 if args.dtype != "fp16" else 0.003,
-                    atol=0.03125 if args.dtype != "fp16" else 0.004,
+                    rtol=0.01 if mode_dtype != "fp16" else 0.003,
+                    atol=0.03125 if mode_dtype != "fp16" else 0.004,
                 )
 
         agree_check(check_combine, args, rank)
+    if fp8_combine and not args.skip_check:
+        # Compare native FP8 input with the same quantized values widened to BF16.
+        completion_boundary(args)
+        widened = expert_output.to(torch.bfloat16)
+        shadow, _, shadow_event = buffer.combine(widened, handle, topk_weights=None)
+        shadow_event.current_stream_wait()
+        torch.npu.synchronize()
+        agree_check(lambda: torch.testing.assert_close(out.cpu(), shadow.cpu(), rtol=0, atol=0), args, rank)
     result = {
         "case_id": args.case_id,
         "route": mode,
@@ -838,7 +870,7 @@ def run_case(buffer, args, rank, world, m, mode):
         recv, _, _, handle, event = trace_call(args, "dispatch.invoke", dispatch)
         trace_call(args, "dispatch.event.wait", event.current_stream_wait)
         trace_call(args, "device.synchronize", torch.npu.synchronize)
-        expert_output = prepare_experts(recv, counts, rank, args.num_experts, world, expert_dtype)
+        expert_output = expert_input(recv)
         result["combine"] = measure(
             lambda: buffer.combine(expert_output, handle, topk_weights=None),
             args,
