@@ -25,10 +25,11 @@ runner 注册入口为仓库 Settings → Actions → Runners → New self-hoste
 - Python 3.11、配套 Torch/torch_npu、CANN 9.2.0 和驱动、URMA 及 SHMEM 所需运行时；
 - g++（C++17）、CMake、Make/Ninja、Bisheng、Git、flock；
 - `requirements-build.txt` 和 `requirements-dev.txt` 中固定版本依赖；
-- 从 `dependencies.lock.json` 固定提交构建、已登记 `deepep-sdk.json` 的 SHMEM SDK。
+- 可访问 `.gitmodules` 中的 SHMEM 源码仓和 SHMEM 构建所需的依赖源。
 
-此版直接使用专用 runner 原生环境，不自动安装驱动、注册 runner、构建 Docker 镜像或重建 SDK。
-SHMEM 版本不匹配时明确失败；更新锁文件后先由管理员维护 SDK。执行作业只调用 `record_shmem_sdk.py --check`。
+作业使用预装的 CANN 和 Python 环境。取得机器锁后，从可信 CI 检出的源码初始化 SHMEM 子模块，
+调用 `scripts/build_shmem.py --rebuild` 构建锁定提交并生成 `deepep-sdk.json`。
+作业将校验通过的 SDK 放到 `SHMEM_ROOT`，随后用它构建和安装当前 PR 的 wheel。
 离线环境可配置完整 wheelhouse，包含构建、测试依赖及传递依赖。
 
 由 runner 维护者在服务账号下执行 `install -d -m 0700 "$HOME/deepep-ci"`，
@@ -37,10 +38,11 @@ SHMEM 版本不匹配时明确失败；更新锁文件后先由管理员维护 S
 
 ```bash
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
+# 由 CI 构建并更新此目录，提供给 wheel 编译及加载使用。
 export SHMEM_ROOT="$HOME/deepep-ci/shmem-sdk"
-source "$SHMEM_ROOT/set_env.sh"
 
-export DEEPEP_CI_PYTHON="$HOME/deepep-ci/venv/bin/python"
+# 示例使用 runner 账号管理的 deepep-ci Conda 环境。
+export DEEPEP_CI_PYTHON="$HOME/deepep-ci/conda/envs/deepep-ci/bin/python"
 # 必须明确预留 2、4 或 8 张卡；没有默认设备，不能空置。
 export DEEPEP_CI_DEVICES=0,1
 export DEEPEP_CI_MASTER_PORT=19090
@@ -51,7 +53,7 @@ export DEEPEP_CI_LOCK="$HOME/deepep-ci/machine.lock"
 # export DEEPEP_CI_WHEELHOUSE="$HOME/deepep-ci/wheelhouse"
 ```
 
-整次作业持有机器锁，设备数从列表推导，支持 EP2/4/8。设备和端口同时要从日常训练、调试任务中预留；
+机器锁覆盖 SHMEM 构建、SDK 更新和后续设备验证。设备数从列表推导，支持 EP2/4/8。设备和端口同时要从日常训练、调试任务中预留；
 文件锁只约束遵守该锁的进程。配置变化后重新运行，报告会记录本次实际 EP。
 同一 required context 允许这三种规模，必须由管理员维护固定覆盖策略；若要求 EP8，固定预留八卡并保护此配置。
 
