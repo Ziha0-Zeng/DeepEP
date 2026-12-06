@@ -1,27 +1,51 @@
 // Copyright (c) 2026, Lu Lu
 const fs = require('node:fs');
 const crypto = require('node:crypto');
-const gate = 'DeepEP / A5 HT';
-const stageGroups = [
-  ['DeepEP / A5 / Environment and Package', /^(environment|package)$/],
-  ['DeepEP / A5 / Dispatch', /^dispatch-/],
-  ['DeepEP / A5 / Combine', /^combine-/],
-];
-const contexts = [gate, ...stageGroups.map(([name]) => name)];
+const standardChecks = {
+  // Preserve the existing required context configured in branch protection.
+  gate: 'DeepEP / A5 HT',
+  groups: [
+    ['DeepEP / NPU / Environment and Package', /^(environment|package)$/],
+    ['DeepEP / Mesh PCIe / Dispatch', /^dispatch$/],
+    ['DeepEP / Mesh PCIe / Combine', /^combine$/],
+    ['DeepEP / MegaMoE', /^megamoe$/],
+  ],
+};
+const autoChecks = {
+  gate: 'DeepEP / Auto HT',
+  groups: [
+    ['DeepEP / Auto / Environment and Package', /^(environment|package)$/],
+    ['DeepEP / Auto / Dispatch', /^dispatch-/],
+    ['DeepEP / Auto / Combine', /^combine-/],
+  ],
+};
+
+function checksFor(mode) {
+  return mode === 'auto' ? autoChecks : standardChecks;
+}
+
+function contextsFor(mode) {
+  const { gate, groups } = checksFor(mode);
+  return [gate, ...groups.map(([name]) => name)];
+}
 
 function request(env) {
   if (!/^[1-9][0-9]*$/.test(env.CI_PR || '') || !Number.isSafeInteger(Number(env.CI_PR))) {
     throw new Error('Invalid PR number');
   }
-  if (!['quick', 'full'].includes(env.CI_MODE)) throw new Error('Invalid CI mode');
+  if (!['quick', 'full', 'auto'].includes(env.CI_MODE)) throw new Error('Invalid CI mode');
   return { pull_number: Number(env.CI_PR), mode: env.CI_MODE };
 }
 
-function expectedStages(world) {
+function expectedStages(world, mode) {
   if (![2, 4, 8].includes(world)) throw new Error('Expected EP2, EP4 or EP8');
-  return ['environment', 'package', ...['server', ...(world === 8 ? ['rank'] : [])].flatMap(dedup => [
-    `dispatch-${dedup}`, `combine-${dedup}-bf16`, `combine-${dedup}-fp8`, `combine-${dedup}-no-weights`,
-  ])];
+  const setup = ['environment', 'package'];
+  if (mode === 'auto') {
+    return [...setup, ...['server', ...(world === 8 ? ['rank'] : [])].flatMap(dedup => [
+      `dispatch-${dedup}`, `combine-${dedup}-bf16`, `combine-${dedup}-fp8`, `combine-${dedup}-no-weights`,
+    ])];
+  }
+  return [...setup, 'dispatch', 'combine', 'megamoe'];
 }
 
 function validateProgress(report, env) {
@@ -34,11 +58,11 @@ function validateProgress(report, env) {
     if (report[key] !== value) throw new Error(`Report identity mismatch: ${key}`);
   }
   if (!['success', 'failure'].includes(report.status)) throw new Error('Invalid NPU report result');
-  const stages = expectedStages(report.world);
+  const stages = expectedStages(report.world, report.mode);
   if (!Array.isArray(report.stages) || report.stages.length > stages.length ||
       report.stages.some((s, i) => s?.name !== stages[i] ||
-        (s.status !== 'success' && !(s.status === 'failure' && i === report.stages.length - 1 &&
-          report.status === 'failure')))) {
+        (s.status !== 'success' && !(s.status === 'failure' && report.status === 'failure' &&
+          ((i >= 2 && report.mode !== 'auto') || i === report.stages.length - 1))))) {
     throw new Error('Invalid or out-of-order NPU stages');
   }
 }
@@ -48,7 +72,7 @@ function validateReport(report, env) {
   if (report.status !== 'success') throw new Error('NPU execution did not succeed');
   if (!/^[a-f0-9]{64}$/.test(report.wheel_sha256 || '') ||
       !/^[a-f0-9]{64}$/.test(report.source_sha256 || '')) throw new Error('Missing artifact identity');
-  if (report.stages.length !== expectedStages(report.world).length) {
+  if (report.stages.length !== expectedStages(report.world, report.mode).length) {
     throw new Error('Required NPU stages are missing');
   }
 }
@@ -59,18 +83,48 @@ function readReport(filename) {
   return JSON.parse(fs.readFileSync(filename, 'utf8'));
 }
 
-function validateRanks(root, report) {
-  for (const stage of expectedStages(report.world).slice(2)) {
-    const directory = `${root}/ht/${stage}`;
-    const reports = fs.readdirSync(directory).filter(name => /^rank-.*\.json$/.test(name));
-    if (reports.length !== report.world) throw new Error(`Wrong rank report count for ${stage}`);
-    for (let rank = 0; rank < report.world; rank++) {
-      const data = readReport(`${directory}/rank-${rank}.json`);
-      if (data.rank !== rank || data.world_size !== report.world || data.passed !== true ||
-          !Number.isInteger(data.checks) || data.checks < 1 || data.source_sha256 !== report.source_sha256 ||
-          (stage.startsWith('combine-') && (data.dispatch_checked !== true || data.notify_checked !== true))) {
-        throw new Error(`Invalid rank evidence for ${stage}, rank ${rank}`);
+function validateRanks(root, report, check) {
+  const auto = report.mode === 'auto';
+  const directory = `${root}/${auto ? 'auto' : 'mesh-pcie'}/${check}`;
+  const reports = fs.readdirSync(directory).filter(name => /^rank-.*\.json$/.test(name));
+  if (reports.length !== report.world) throw new Error(`Wrong rank report count for ${check}`);
+  const tokens = report.mode === 'full' ? 257 : 32;
+  for (let rank = 0; rank < report.world; rank++) {
+    const data = readReport(`${directory}/rank-${rank}.json`);
+    if (data.rank !== rank || data.world_size !== report.world || data.passed !== true ||
+        !Number.isInteger(data.checks) || data.checks < 1 || data.source_sha256 !== report.source_sha256 ||
+        data.tokens !== tokens) {
+      throw new Error(`Invalid rank evidence for ${check}, rank ${rank}`);
+    }
+    if (auto) {
+      if (check.startsWith('combine-') && (data.dispatch_checked !== true || data.notify_checked !== true)) {
+        throw new Error(`Auto Combine did not verify Dispatch and Notify, rank ${rank}`);
       }
+    } else if (data.checks !== 4 || data.check !== check || data.machine_type !== 'mesh_pcie' || data.transport !== 'mte') {
+      throw new Error(`Invalid rank evidence for ${check}, rank ${rank}`);
+    }
+  }
+}
+
+function validateMegaMoE(root, report) {
+  const directory = `${root}/megamoe`;
+  for (let rank = 0; rank < report.world; rank++) {
+    const rankPath = `${directory}/rank_${rank}`;
+    const manifest = readReport(`${rankPath}/manifest.json`);
+    const model = manifest.config?.model;
+    if (manifest.rank !== rank || manifest.ep_size !== report.world || manifest.mode !== 'accuracy' ||
+        manifest.input !== 'bf16' || manifest.routing !== 'balanced' || manifest.api !== 'fp8_fp4_mega_moe' ||
+        manifest.device_communication !== 'shmem_mte' || manifest.build?.source_sha256 !== report.source_sha256 ||
+        manifest.build?.megamoe?.enabled !== true || model?.hidden !== 1024 || model.intermediate_hidden !== 256 ||
+        model.num_experts !== 8 || model.num_topk !== 2 || model.num_shared_experts !== 0) {
+      throw new Error(`Invalid MegaMoE manifest for rank ${rank}`);
+    }
+    const accuracy = readReport(`${rankPath}/bs_32/accuracy.json`);
+    if (!Array.isArray(accuracy) || accuracy.length !== report.world ||
+        accuracy.some((item, index) => item?.rank !== index || item.passed !== true ||
+          item.total_tokens !== 32 || item.checked_token_count !== 32 ||
+          item.counts_equal !== true || item.cumulative_counts_equal !== true)) {
+      throw new Error(`Invalid MegaMoE accuracy evidence for rank ${rank}`);
     }
   }
 }
@@ -84,10 +138,10 @@ async function validateArtifacts(root, report) {
   if (hash.digest('hex') !== report.wheel_sha256) throw new Error('Archived wheel checksum mismatch');
   const validation = readReport(`${root}/package/validation.json`);
   if (validation.wheel_sha256 !== report.wheel_sha256 ||
-      validation.build_info?.source_sha256 !== report.source_sha256 || validation.runtime_ranks !== 0) {
+      validation.build_info?.source_sha256 !== report.source_sha256 || validation.runtime_ranks !== 0 ||
+      validation.build_info?.megamoe?.enabled !== (report.mode !== 'auto')) {
     throw new Error('Package validation identity mismatch');
   }
-  validateRanks(root, report);
 }
 
 async function markPending({ github, context }) {
@@ -96,7 +150,7 @@ async function markPending({ github, context }) {
     ...context.repo, ref: pr.head.sha, per_page: 100,
   });
   const initialized = new Set(data.statuses.map(status => status.context));
-  for (const name of contexts.filter(name => !initialized.has(name))) {
+  for (const name of contextsFor('quick').filter(name => !initialized.has(name))) {
     await github.rest.repos.createCommitStatus({
       ...context.repo, sha: pr.head.sha, context: name, state: 'pending', target_url: pr.html_url,
       description: 'Awaiting a collaborator to run /run-npu-ci quick or full',
@@ -109,7 +163,7 @@ function runUrl(context) {
 }
 
 async function requireTriggerAccess(github, repo, username, minimumPermission) {
-  if (!username) throw new Error('The A5 run must identify its requester');
+  if (!username) throw new Error('The NPU run must identify its requester');
   const { data } = await github.rest.repos.getCollaboratorPermissionLevel({ ...repo, username });
   // GitHub reports Maintain as write in the base permission field.
   if (data.permission !== 'admin' && data.permission !== minimumPermission) {
@@ -126,7 +180,7 @@ async function getReadyPullRequest(github, repo, pull_number, defaultBranch) {
 }
 
 async function dispatchFromComment({ github, context }) {
-  const match = context.payload.comment.body.trim().match(/^\/run-npu-ci(?:\s+(quick|full))?$/);
+  const match = context.payload.comment.body.trim().match(/^\/run-npu-ci(?:\s+(quick|full|auto))?$/);
   if (!match) return;
 
   const { actor, issue, repo } = context;
@@ -140,7 +194,7 @@ async function dispatchFromComment({ github, context }) {
 }
 
 async function prepare({ github, context, core, env }) {
-  const { pull_number } = request(env);
+  const { pull_number, mode } = request(env);
   const actor = env.CI_TRIGGERING_ACTOR || context.actor;
   const dispatchedByBot = actor === 'github-actions[bot]';
   const username = dispatchedByBot ? env.CI_REQUESTED_BY : actor;
@@ -155,10 +209,11 @@ async function prepare({ github, context, core, env }) {
   if (branch.commit.sha !== env.CI_TRUSTED_SHA) {
     throw new Error('Default branch changed before validation; start a new run');
   }
-  for (const name of contexts) {
+  for (const name of contextsFor(mode)) {
     await github.rest.repos.createCommitStatus({
       ...context.repo, sha: pr.head.sha, context: name, state: 'pending',
-      description: 'A5 HT build and correctness checks queued', target_url: runUrl(context),
+      description: mode === 'auto' ? 'Auto HT build and correctness checks queued' : 'Single-host NPU checks queued',
+      target_url: runUrl(context),
     });
   }
   core.setOutput('head_sha', pr.head.sha);
@@ -167,19 +222,19 @@ async function prepare({ github, context, core, env }) {
   core.setOutput('base_ref', pr.base.ref);
 }
 
-function stageResults(report, passed) {
-  const stages = report ? expectedStages(report.world) : [];
+function stageResults(mode, report, verified, invalid) {
+  const stages = report ? expectedStages(report.world, report.mode) : [];
   const completed = new Map(report?.stages.map(stage => [stage.name, stage.status]));
-  return stageGroups.map(([name, pattern]) => {
+  return checksFor(mode).groups.map(([name, pattern]) => {
     const required = stages.filter(stage => pattern.test(stage));
-    const failed = required.find(stage => completed.get(stage) === 'failure');
-    const count = required.filter(stage => completed.get(stage) === 'success').length;
-    const success = passed || (report?.status === 'failure' && count === required.length);
-    let description = 'No verified A5 result';
+    const failed = required.find(stage => completed.get(stage) === 'failure' || invalid.has(stage));
+    const count = required.filter(stage => verified.has(stage)).length;
+    const success = required.length > 0 && count === required.length;
+    let description = 'No verified NPU result';
     if (success) description = `${count}/${required.length} stages passed`;
-    else if (failed) description = `Failed at ${failed}`;
-    else if (report?.status === 'failure') description = `${count}/${required.length} stages completed`;
-    return { context: name, state: success ? 'success' : 'failure', description };
+    else if (failed) description = invalid.get(failed) || `Failed at ${failed}`;
+    else if (report) description = `${count}/${required.length} stages verified`;
+    return { context: name, state: success ? 'success' : 'failure', description: description.slice(0, 140) };
   });
 }
 
@@ -187,37 +242,58 @@ async function finalize({ github, context, core, env }) {
   let state = 'failure';
   let description;
   let report;
+  const verified = new Set();
+  const invalid = new Map();
   try {
     const { pull_number } = request(env);
-    if (env.CI_DOWNLOAD_RESULT !== 'success') throw new Error('A5 artifact download did not succeed');
+    if (env.CI_DOWNLOAD_RESULT !== 'success') throw new Error('NPU artifact download did not succeed');
     const directory = `${env.GITHUB_WORKSPACE}/reports`;
     const candidate = readReport(`${directory}/result.json`);
     validateProgress(candidate, env);
     report = candidate;
-    if (env.CI_A5_RESULT !== 'success') {
-      const failed = report.stages.find(stage => stage.status === 'failure');
-      throw new Error(failed ? `A5 failed at ${failed.name}` : 'A5 job did not succeed');
-    }
-    validateReport(report, env);
-    await validateArtifacts(directory, report);
     const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number });
     if (pr.state !== 'open' || pr.draft || pr.head.sha !== env.CI_HEAD_SHA || pr.base.ref !== env.CI_BASE_REF) {
       throw new Error('PR changed during CI; run again after updating the PR');
     }
     const { data: base } = await github.rest.repos.getBranch({ ...context.repo, branch: env.CI_BASE_REF });
     if (base.commit.sha !== env.CI_BASE_SHA) throw new Error('Base changed during CI; update the PR and run again');
+    const completed = new Map(report.stages.map(stage => [stage.name, stage.status]));
+    if (completed.get('environment') === 'success') verified.add('environment');
+    if (completed.get('package') === 'success') {
+      await validateArtifacts(directory, report);
+      verified.add('package');
+      for (const check of expectedStages(report.world, report.mode).slice(2)) {
+        if (completed.get(check) !== 'success') continue;
+        try {
+          if (check === 'megamoe') validateMegaMoE(directory, report);
+          else validateRanks(directory, report, check);
+          verified.add(check);
+        } catch (error) {
+          invalid.set(check, error.message);
+        }
+      }
+    }
+    if (invalid.size) throw new Error([...invalid.values()].join('; '));
+    if (env.CI_A5_RESULT !== 'success') {
+      const failed = report.stages.filter(stage => stage.status === 'failure').map(stage => stage.name);
+      throw new Error(failed.length ? `NPU failed at ${failed.join(', ')}` : 'NPU job did not succeed');
+    }
+    validateReport(report, env);
     state = 'success';
-    description = `A5 EP${report.world} HT ${env.CI_MODE}: package and all required cases passed`;
+    description = report.mode === 'auto'
+      ? `Auto HT EP${report.world}: package, dispatch and combine passed`
+      : `Mesh PCIe EP${report.world} ${env.CI_MODE}: package, dispatch, combine and MegaMoE passed`;
   } catch (error) {
     description = error.message;
     core.setFailed(description);
   }
-  const stages = stageResults(report, state === 'success');
-  await core.summary.addHeading('DeepEP A5 HT').addRaw(`${state}: ${description}`, true).addTable([
+  const stages = stageResults(env.CI_MODE, report, verified, invalid);
+  const { gate } = checksFor(env.CI_MODE);
+  await core.summary.addHeading('DeepEP single-host NPU CI').addRaw(`${state}: ${description}`, true).addTable([
     ['Check', 'Result', 'Details'],
     ...stages.map(result => [result.context, result.state, result.description]),
   ]).write();
-  // Publish the required aggregate only after all diagnostics are recorded.
+  // Publish the aggregate after all diagnostics are recorded.
   for (const status of [...stages, { context: gate, state, description: description.slice(0, 140) }]) {
     await github.rest.repos.createCommitStatus({
       ...context.repo, sha: env.CI_HEAD_SHA, ...status, target_url: runUrl(context),

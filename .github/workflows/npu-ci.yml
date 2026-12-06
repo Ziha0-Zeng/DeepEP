@@ -1,5 +1,5 @@
-name: DeepEP A5 HT CI
-run-name: 'A5 HT PR #${{ inputs.pr_number }} (${{ inputs.ci_mode }})'
+name: DeepEP Single-host NPU CI
+run-name: 'Single-host NPU PR #${{ inputs.pr_number }} (${{ inputs.ci_mode }})'
 
 on:
   workflow_dispatch:
@@ -8,9 +8,9 @@ on:
         description: Pull request number
         required: true
       ci_mode:
-        description: Correctness matrix (both modes satisfy the HT gate)
+        description: Correctness matrix for mesh_pcie with MegaMoE or standalone Auto HT
         type: choice
-        options: [quick, full]
+        options: [quick, full, auto]
         default: quick
       requested_by:
         description: Original requester for comment dispatch
@@ -20,7 +20,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: deepep-a5-pr-${{ inputs.pr_number }}
+  group: deepep-npu-pr-${{ inputs.pr_number }}-${{ inputs.ci_mode == 'auto' && 'auto' || 'mesh-pcie' }}
   cancel-in-progress: false
 
 jobs:
@@ -74,7 +74,7 @@ jobs:
           fetch-depth: 0
           path: source
           persist-credentials: false
-      - name: Build, install and run HT tests
+      - name: Build and install wheel, then run device checks
         env:
           CI_HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
           CI_BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
@@ -93,7 +93,9 @@ jobs:
             ${{ runner.temp }}/deepep-${{ github.run_id }}-${{ github.run_attempt }}/package/validation.json
             ${{ runner.temp }}/deepep-${{ github.run_id }}-${{ github.run_attempt }}/package/*tests.xml
             ${{ runner.temp }}/deepep-${{ github.run_id }}-${{ github.run_attempt }}/package/dist/*
-            ${{ runner.temp }}/deepep-${{ github.run_id }}-${{ github.run_attempt }}/ht/**/*.json
+            ${{ runner.temp }}/deepep-${{ github.run_id }}-${{ github.run_attempt }}/mesh-pcie/**/*.json
+            ${{ runner.temp }}/deepep-${{ github.run_id }}-${{ github.run_attempt }}/auto/**/*.json
+            ${{ runner.temp }}/deepep-${{ github.run_id }}-${{ github.run_attempt }}/megamoe/**/*.json
           if-no-files-found: error
           retention-days: 7
 

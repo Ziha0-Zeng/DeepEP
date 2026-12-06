@@ -17,7 +17,7 @@ source "$config"
 : "${DEEPEP_CI_LOCK:?Set one shared absolute machine lock path}"
 export DEEPEP_CI_DEVICES DEEPEP_CI_MASTER_PORT DEEPEP_CI_SHMEM_PORT SHMEM_ROOT ASCEND_HOME_PATH
 export DEEPEP_NPU_ARCH=Ascend950
-export DEEPEP_BUILD_MEGAMOE=OFF DEEPEP_BUILD_EP_GMM_FUSED=OFF
+export DEEPEP_MEGAMOE_TIMER=OFF DEEPEP_BUILD_EP_GMM_FUSED=OFF
 unset PYTHONPATH PYTHONOPTIMIZE
 command -v flock >/dev/null
 command -v g++ >/dev/null
@@ -57,6 +57,14 @@ env -u LD_LIBRARY_PATH -u LD_PRELOAD git -C "$trusted_root" submodule update --i
 "$ci_python" "$trusted_root/scripts/build_shmem.py" --rebuild
 mkdir -p -- "$(dirname -- "$SHMEM_ROOT")"
 publish_shmem_sdk
+if [[ "${CI_MODE:-}" == auto ]]; then
+    export DEEPEP_BUILD_MEGAMOE=OFF
+else
+    export DEEPEP_BUILD_MEGAMOE=ON
+    printf '%s\n' 'Checking out the CATLASS headers pinned by trusted CI'
+    env -u LD_LIBRARY_PATH -u LD_PRELOAD git -C "$trusted_root" submodule update --init -- third-party/catlass
+    export CATLASS_ROOT="$trusted_root/third-party/catlass"
+fi
 export LD_LIBRARY_PATH="$SHMEM_ROOT/lib:${LD_LIBRARY_PATH:-}"
 unset PYTHONPATH PYTHONOPTIMIZE
 "$ci_python" "$trusted_root/ci/run_a5.py" --source "$1" --output "$2"

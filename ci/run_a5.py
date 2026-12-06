@@ -1,5 +1,5 @@
 # Copyright (c) 2026, Lu Lu
-"""A5 HT gate orchestration; run this file from the trusted CI checkout."""
+"""Single-host NPU gate orchestration; run this file from the trusted CI checkout."""
 
 import argparse
 import ctypes
@@ -23,22 +23,28 @@ def configuration(env):
     ports = [int(env[name]) for name in ("DEEPEP_CI_MASTER_PORT", "DEEPEP_CI_SHMEM_PORT")]
     if any(not 1024 <= p <= 65535 for p in ports) or len(set(ports)) != 2:
         raise ValueError("Use two different reserved ports in 1024..65535")
-    if env.get("CI_MODE") not in ("quick", "full"):
-        raise ValueError("CI_MODE must be quick or full")
+    if env.get("CI_MODE") not in ("quick", "full", "auto"):
+        raise ValueError("CI_MODE must be quick, full or auto")
     return len(devices), ports
 
 
 def cases(world, mode):
     if world not in (2, 4, 8) or mode not in ("quick", "full"):
         raise ValueError("Unsupported test matrix")
-    tokens = 33 if mode == "quick" else 257
+    tokens = 32 if mode == "quick" else 257
+    return [(check, tokens) for check in ("dispatch", "combine")]
+
+
+def auto_cases(world):
+    if world not in (2, 4, 8):
+        raise ValueError("Unsupported auto test matrix")
     common = [
         "--ep-size",
         str(world),
         "--nproc-per-node",
         str(world),
         "--tokens",
-        str(tokens),
+        "32",
         "--topk",
         "6",
         "--experts",
@@ -70,7 +76,7 @@ def cases(world, mode):
     return result
 
 
-def verify_ranks(directory, world, source_hash, combine=False):
+def verify_ranks(directory, world, source_hash, check, tokens, *, auto=False):
     paths = sorted(directory.glob("rank-*.json"))
     if {p.name for p in paths} != {f"rank-{r}.json" for r in range(world)}:
         raise ValueError("Missing or unexpected rank reports")
@@ -85,10 +91,21 @@ def verify_ranks(directory, world, source_hash, combine=False):
             or type(data.get("checks")) is not int
             or data["checks"] < 1
             or data.get("source_sha256") != source_hash
+            or data.get("tokens") != tokens
         ):
-            raise ValueError(f"Invalid rank report: {rank}")
-        if combine and (data.get("dispatch_checked") is not True or data.get("notify_checked") is not True):
-            raise ValueError("Combine did not validate native Dispatch and Notify")
+            raise ValueError(f"Invalid {check} rank report: {rank}")
+        if auto:
+            if check.startswith("combine-") and (
+                data.get("dispatch_checked") is not True or data.get("notify_checked") is not True
+            ):
+                raise ValueError(f"Auto Combine did not validate native Dispatch and Notify: {rank}")
+        elif (
+            data["checks"] != 4
+            or data.get("machine_type") != "mesh_pcie"
+            or data.get("transport") != "mte"
+            or data.get("check") != check
+        ):
+            raise ValueError(f"Invalid {check} rank report: {rank}")
 
 
 def stop_group(process):
@@ -220,6 +237,7 @@ def main():
     try:
         world, (master_port, shmem_port) = configuration(env)
         report["world"] = world
+        mode = env["CI_MODE"]
         env["ASCEND_RT_VISIBLE_DEVICES"] = env["DEEPEP_CI_DEVICES"]
         env["DEEPEP_SHMEM_ENDPOINT"] = f"tcp://127.0.0.1:{shmem_port}"
 
@@ -232,7 +250,7 @@ def main():
                 check=False,
             )
             if ancestor.returncode != 0:
-                raise ValueError("PR head must contain the current base commit. Update the PR and rerun A5 CI.")
+                raise ValueError("PR head must contain the current base commit. Update the PR and rerun NPU CI.")
             run(
                 [sys.executable, source / "scripts/record_shmem_sdk.py", "--sdk", env["SHMEM_ROOT"], "--check"],
                 cwd=output,
@@ -260,22 +278,75 @@ def main():
             if len(wheels) != 1 or hashlib.sha256(wheels[0].read_bytes()).hexdigest() != validation["wheel_sha256"]:
                 raise ValueError("Wheel identity mismatch")
             if validation["runtime_ranks"] != 0:
-                raise ValueError("A5 package validation must run without the Runtime probe")
+                raise ValueError("NPU package validation must run without the Runtime probe")
+            megamoe_enabled = mode != "auto"
+            if validation["build_info"].get("megamoe", {}).get("enabled") is not megamoe_enabled:
+                raise ValueError("Installed wheel MegaMoE setting does not match the CI mode")
             report["wheel_sha256"] = validation["wheel_sha256"]
             report["source_sha256"] = validation["build_info"]["source_sha256"]
 
         stage("package", check_package)
-        for name, script, flags in cases(world, env["CI_MODE"]):
-            directory = output / "ht" / name
+        python = package / "venv/bin/python"
+        if mode == "auto":
+            for name, script, flags in auto_cases(world):
+                directory = output / "auto" / name
 
-            def check(script=script, flags=flags, directory=directory, name=name):
+                def check(name=name, script=script, flags=flags, directory=directory):
+                    run(
+                        [
+                            python,
+                            package / "tests/elastic" / script,
+                            *flags,
+                            "--master-port",
+                            str(master_port),
+                            "--output",
+                            directory,
+                        ],
+                        cwd=package,
+                        env=env,
+                        log=output / f"{name}.log",
+                        timeout=1200,
+                    )
+                    verify_ranks(directory, world, report["source_sha256"], name, 32, auto=True)
+
+                stage(name, check)
+            report["status"] = "success"
+            return
+
+        torchrun = [
+            python,
+            "-m",
+            "torch.distributed.run",
+            "--nnodes",
+            "1",
+            "--nproc-per-node",
+            str(world),
+            "--master-addr",
+            "127.0.0.1",
+            "--master-port",
+            str(master_port),
+        ]
+        failures = []
+
+        def device_stage(name, action):
+            try:
+                stage(name, action)
+            except Exception as error:
+                failures.append(f"{name}: {error}")
+
+        for name, tokens in cases(world, mode):
+            directory = output / "mesh-pcie" / name
+            directory.mkdir(parents=True)
+
+            def check(name=name, tokens=tokens, directory=directory):
                 run(
                     [
-                        package / "venv/bin/python",
-                        package / "tests/elastic" / script,
-                        *flags,
-                        "--master-port",
-                        str(master_port),
+                        *torchrun,
+                        Path(__file__).with_name("run_mesh_pcie.py"),
+                        "--check",
+                        name,
+                        "--tokens",
+                        str(tokens),
                         "--output",
                         directory,
                     ],
@@ -284,9 +355,59 @@ def main():
                     log=output / f"{name}.log",
                     timeout=1200,
                 )
-                verify_ranks(directory, world, report["source_sha256"], combine=script == "test_combine.py")
+                verify_ranks(directory, world, report["source_sha256"], name, tokens)
 
-            stage(name, check)
+            device_stage(name, check)
+
+        def check_megamoe():
+            common = [
+                "--config",
+                "smoke",
+                "--bs-values",
+                "32",
+                "--input",
+                "bf16",
+                "--golden-dir",
+                output / "megamoe-golden",
+            ]
+            run(
+                [
+                    python,
+                    "-m",
+                    "deep_ep_experimental.megamoe.golden",
+                    *common,
+                    "--ep-size",
+                    str(world),
+                    "--ranks",
+                    f"0-{world - 1}",
+                    "--workers",
+                    str(min(world, 4)),
+                ],
+                cwd=package,
+                env=dict(env, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1"),
+                log=output / "megamoe-golden.log",
+                timeout=300,
+            )
+            run(
+                [
+                    *torchrun,
+                    "--module",
+                    "deep_ep_experimental.megamoe.benchmark",
+                    *common,
+                    "--mode",
+                    "accuracy",
+                    "--output-dir",
+                    output / "megamoe",
+                ],
+                cwd=package,
+                env=env,
+                log=output / "megamoe.log",
+                timeout=600,
+            )
+
+        device_stage("megamoe", check_megamoe)
+        if failures:
+            raise RuntimeError("NPU device checks failed: " + "; ".join(failures))
         report["status"] = "success"
     except Exception as error:
         report["error"] = str(error)

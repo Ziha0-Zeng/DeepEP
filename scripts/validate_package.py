@@ -351,9 +351,10 @@ def main():
     run([python, "-I", "-c", probe], output, env, 120)
     if info.get("megamoe", {}).get("enabled"):
         probe_beta = (
-            "import pathlib,sys; from deep_ep_experimental.megamoe.api import _extension; "
+            "import pathlib,sys,torch,torch_npu; from deep_ep_experimental.megamoe.api import _extension; "
             "m=_extension(); assert pathlib.Path(m.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve()); "
-            "assert callable(m.forward) and callable(m.buffer_size); print('Installed MegaMoE extension loaded; no device call')"
+            "assert callable(m.Plan.forward) and callable(m.buffer_size); assert not torch.npu.is_initialized(); "
+            "print('Installed MegaMoE extension loaded; no device call')"
         )
         run([python, "-I", "-c", probe_beta], output, env, 120)
     # Copy tests, not the Python package: sys.path cannot select checkout code.
