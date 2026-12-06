@@ -81,7 +81,7 @@ workflow 合入默认分支后，具有仓库写权限的协作者可在 PR 评�
 | 阶段 | 内容 |
 | --- | --- |
 | environment | 固定 SHMEM SDK 的版本、头文件和库校验和检查 |
-| package | `validate_package.py` 的源码测试、wheel/sdist、sdist 重建、隔离安装、安装后测试及实际 Runtime probe |
+| package | `validate_package.py` 的源码测试、wheel/sdist、sdist 重建、隔离安装和安装后回归 |
 | dispatch-server | server 去重，所有路由、BF16/FP8、权重切换、fresh/cached、输出生命周期 |
 | combine-server-bf16/fp8 | 显式 `--with-dispatch --with-weights`，验证实际 Dispatch/Notify/Combine |
 | combine-server-no-weights | 实际 Dispatch/Combine 的无权重路径 |
@@ -89,12 +89,13 @@ workflow 合入默认分支后，具有仓库写权限的协作者可在 PR 评�
 
 quick 使用 T33，full 使用 T257；都为 H7168/K6/E256、所有路由、重复三轮、无 profiler。
 两种模式都满足本版 HT 门禁，full 增加跨 chunk 边界覆盖，不代表全规模验证。
-Dispatch 和 Runtime probe 沿用 ElasticBuffer 的默认 1 GiB huge-page 分配，部署时必须为预留设备准备对应的 SHMEM huge-page 资源。
+Dispatch 沿用 ElasticBuffer 的默认 1 GiB huge-page 分配，部署时必须为预留设备准备对应的 SHMEM huge-page 资源。
 Combine 显式关闭 1 GiB huge-page 工作区要求，验证普通分配路径；其 huge-page 路径须另设用例。
 任一阶段失败立即结束，不会运行后续阶段；缺少必需阶段的报告不能发布成功。
 不能将 EP2 通过视为 EP8、跨机 HT 或 LL 已验证。
 
-`scripts/validate_package.py --runtime-ranks` 只验证资源/事件生命周期，因此另执行 HT ST。
+A5 流水线的设备阶段执行 Dispatch 和 Combine。需要单独验证资源和事件生命周期时，
+可手动为 `scripts/validate_package.py` 指定 `--runtime-ranks`。
 所有设备 ST 使用验证目录里的已安装 wheel 和复制后的测试，工作目录位于源码树之外。
 每个命令有超时，Linux subreaper 及进程组清理回收本作业的子进程。
 
@@ -106,7 +107,7 @@ Combine 显式关闭 1 GiB huge-page 工作区要求，验证普通分配路径�
 
 | PR 检查名 | 内容 |
 | --- | --- |
-| `DeepEP / A5 / Environment and Package` | 环境、wheel/sdist 安装和 Runtime probe |
+| `DeepEP / A5 / Environment and Package` | 环境、wheel/sdist 构建、隔离安装和安装后回归 |
 | `DeepEP / A5 / Dispatch` | 本次 EP 规模要求的 Dispatch 用例 |
 | `DeepEP / A5 / Combine` | 本次 EP 规模要求的 Combine 用例 |
 | `DeepEP / A5 HT` | 总门禁，验证所有阶段及同一次运行的报告和产物 |

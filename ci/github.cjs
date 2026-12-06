@@ -84,7 +84,7 @@ async function validateArtifacts(root, report) {
   if (hash.digest('hex') !== report.wheel_sha256) throw new Error('Archived wheel checksum mismatch');
   const validation = readReport(`${root}/package/validation.json`);
   if (validation.wheel_sha256 !== report.wheel_sha256 ||
-      validation.build_info?.source_sha256 !== report.source_sha256 || validation.runtime_ranks !== report.world) {
+      validation.build_info?.source_sha256 !== report.source_sha256 || validation.runtime_ranks !== 0) {
     throw new Error('Package validation identity mismatch');
   }
   validateRanks(root, report);

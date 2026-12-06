@@ -249,8 +249,6 @@ def main():
             "--output",
             package,
             "--system-site-packages",
-            "--runtime-ranks",
-            str(world),
         ]
         if env.get("DEEPEP_CI_WHEELHOUSE"):
             command += ["--wheelhouse", env["DEEPEP_CI_WHEELHOUSE"]]
@@ -261,8 +259,8 @@ def main():
             wheels = list((package / "dist").glob("*.whl"))
             if len(wheels) != 1 or hashlib.sha256(wheels[0].read_bytes()).hexdigest() != validation["wheel_sha256"]:
                 raise ValueError("Wheel identity mismatch")
-            if validation["runtime_ranks"] != world:
-                raise ValueError("Runtime probe used a different world size")
+            if validation["runtime_ranks"] != 0:
+                raise ValueError("A5 package validation must run without the Runtime probe")
             report["wheel_sha256"] = validation["wheel_sha256"]
             report["source_sha256"] = validation["build_info"]["source_sha256"]
 

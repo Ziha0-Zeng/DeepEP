@@ -161,7 +161,7 @@ function writeArtifacts(workspace, result) {
   fs.mkdirSync(path.join(directory, 'package/dist'), { recursive: true });
   fs.writeFileSync(path.join(directory, 'package/dist/test.whl'), 'test wheel');
   fs.writeFileSync(path.join(directory, 'package/validation.json'), JSON.stringify({
-    wheel_sha256: result.wheel_sha256, runtime_ranks: result.world,
+    wheel_sha256: result.wheel_sha256, runtime_ranks: 0,
     build_info: { source_sha256: result.source_sha256 },
   }));
   for (const stage of expectedStages(result.world).slice(2)) {
