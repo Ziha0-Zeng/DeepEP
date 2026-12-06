@@ -1290,7 +1290,9 @@ def test_dispatch_destination_initialization():
     import ast
     from types import SimpleNamespace
 
-    path = Path(__file__).resolve().parents[2] / "deep_ep/backends/mesh_clos/elastic.py"
+    from deep_ep.backends.mesh_clos import elastic
+
+    path = Path(elastic.__file__)
     tree = ast.parse(path.read_text(encoding="utf-8"))
     # Execute the production initialization block without requiring an NPU.
     branch = next(

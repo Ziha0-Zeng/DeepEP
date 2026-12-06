@@ -1332,9 +1332,7 @@ def test_rank_return_plan_has_unique_slots_and_complete_reduction(monkeypatch, w
 @pytest.mark.parametrize("world", [8, 16, 32, 64, 128, 256])
 @pytest.mark.parametrize("topk", [1, 6, 16])
 def test_combine_return_slots_cover_topk(world, topk):
-    combine_layout = runpy.run_path(str(Path(__file__).parents[2] / "deep_ep/backends/mesh_clos/_elastic_layout.py"))[
-        "combine_layout"
-    ]
+    from deep_ep.backends.mesh_clos._elastic_layout import combine_layout
 
     tokens, hidden = 16384, 7168
     layout = combine_layout(world, tokens, topk, 1, 1, 512, hidden)
@@ -3859,7 +3857,8 @@ def test_chunk_notify_chunk_layout_matches_host_tiling(tmp_path):
     compiler = shutil.which("g++") or shutil.which("clang++")
     if not compiler:
         pytest.skip("Requires a host C++ compiler")
-    layout = runpy.run_path(str(_chunk_ROOT / "deep_ep/backends/mesh_clos/_elastic_layout.py"))
+    from deep_ep.backends.mesh_clos import _elastic_layout as layout
+
     source = tmp_path / "chunk_layout.cpp"
     source.write_text(
         r"""
@@ -3888,14 +3887,14 @@ int main()
     )
     for line in subprocess.check_output([str(binary)], text=True).splitlines():
         world, tokens, size, count, nbytes, forward, masks, cbytes = map(int, line.split())
-        notify = layout["workspace_layout"](world, tokens, 6, 512, size)
-        combine = layout["combine_layout"](world, tokens, 6, 4 * tokens * 6, 4 * tokens * 6, size)
+        notify = layout.workspace_layout(world, tokens, 6, 512, size)
+        combine = layout.combine_layout(world, tokens, 6, 4 * tokens * 6, 4 * tokens * 6, size)
         assert count == (tokens + size - 1) // size + 3
         assert (nbytes, forward, masks) == tuple(
             (notify[n] for n in ("workspace_bytes", "forward_tile_offsets", "source_chunk_masks"))
         )
         assert cbytes == combine["workspace_bytes"]
-        hint = layout["elastic_size_hint"](world, tokens, 6, 512, 4 * tokens * 6, 4 * tokens * 6)
+        hint = layout.elastic_size_hint(world, tokens, 6, 512, 4 * tokens * 6, 4 * tokens * 6)
         assert max(nbytes, cbytes) <= hint // 2
 
 
