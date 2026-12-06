@@ -31,29 +31,32 @@ runner 注册入口为仓库 Settings → Actions → Runners → New self-hoste
 SHMEM 版本不匹配时明确失败；更新锁文件后先由管理员维护 SDK。执行作业只调用 `record_shmem_sdk.py --check`。
 离线环境可配置完整 wheelhouse，包含构建、测试依赖及传递依赖。
 
-由管理员创建 `/etc/deepep-ci/runner.env`，并确保 runner 用户不能修改它。以下路径和端口仅为示例：
+由 runner 维护者在服务账号下执行 `install -d -m 0700 "$HOME/deepep-ci"`，
+然后编辑 `~/deepep-ci/runner.env`。例如账号为 `zzh` 时，配置文件为 `/home/zzh/deepep-ci/runner.env`。
+下方示例将 Python 环境、SHMEM SDK、共享锁和可选 wheelhouse 放在同一目录。CANN 使用主机已安装的环境。
 
 ```bash
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
-export SHMEM_ROOT=/opt/deepep/shmem-sdk
+export SHMEM_ROOT="$HOME/deepep-ci/shmem-sdk"
 source "$SHMEM_ROOT/set_env.sh"
 
-export DEEPEP_CI_PYTHON=/opt/deepep/python/bin/python
+export DEEPEP_CI_PYTHON="$HOME/deepep-ci/venv/bin/python"
 # 必须明确预留 2、4 或 8 张卡；没有默认设备，不能空置。
 export DEEPEP_CI_DEVICES=0,1
 export DEEPEP_CI_MASTER_PORT=19090
 export DEEPEP_CI_SHMEM_PORT=19091
-# 预先创建 runner 可写的锁文件，所有本机 DeepEP runner 共用同一路径。
-export DEEPEP_CI_LOCK=/var/lock/deepep-ci-machine.lock
+# 所有本机 DeepEP runner 共用 runner 可写的同一个锁文件。
+export DEEPEP_CI_LOCK="$HOME/deepep-ci/machine.lock"
 # 可选；配置后 package 验证仅从该目录安装依赖。
-# export DEEPEP_CI_WHEELHOUSE=/opt/deepep/wheelhouse
+# export DEEPEP_CI_WHEELHOUSE="$HOME/deepep-ci/wheelhouse"
 ```
 
 整次作业持有机器锁，设备数从列表推导，支持 EP2/4/8。设备和端口同时要从日常训练、调试任务中预留；
 文件锁只约束遵守该锁的进程。配置变化后重新运行，报告会记录本次实际 EP。
 同一 required context 允许这三种规模，必须由管理员维护固定覆盖策略；若要求 EP8，固定预留八卡并保护此配置。
 
-自托管 runner 会编译和执行待检 PR 代码。使用专用账号和可重置的测试节点，隔离生产网络、凭据和私有源码。
+自托管 runner 会以服务账号执行待检 PR 代码，该账号也能修改家目录里的配置。
+使用专用账号和可重置的测试节点，隔离生产网络、凭据和私有源码。
 有组织 runner group 时，将其限制到默认分支上的 `.github/workflows/npu-ci.yml`。
 公共仓库的设备节点应采用每作业重置的环境，并在部署时验证只有预期的工作流可以访问 runner。
 写状态的 prepare/finalize 在 GitHub-hosted runner 上执行，设备 job 只授予 contents read，checkout 不保留 Git 凭据。

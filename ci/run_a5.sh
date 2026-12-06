@@ -2,8 +2,8 @@
 # Copyright (c) 2026, Lu Lu
 set -euo pipefail
 
-# Provisioned by the runner administrator, never taken from the PR checkout.
-config=/etc/deepep-ci/runner.env
+# Host configuration in the runner account's home directory.
+config="${HOME:?Runner HOME is not set}/deepep-ci/runner.env"
 if [[ ! -f "$config" ]]; then
     echo "Missing $config; follow docs/ci.md" >&2
     exit 1
