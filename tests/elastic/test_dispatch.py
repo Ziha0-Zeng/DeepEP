@@ -1585,6 +1585,46 @@ def profile_operator(args, rank, scenario, invoke, validate, build_info, log, *,
     return summary
 
 
+def capture_kernel_timeline(args, rank, world, scenario, buffer, invoke, validate, info, log, *, fp8, weights):
+    import torch
+
+    exporter = runpy.run_path(str(Path(__file__).with_name("dispatch_timeline.py")))
+    metrics = runpy.run_path(str(Path(__file__).with_name("dispatch_metrics.py")))
+    with torch.npu.stream(buffer._runtime.stream):
+        profile = torch.zeros((64, 32), dtype=torch.int64, device="npu")
+        timeline = torch.zeros((64, exporter["WORDS"]), dtype=torch.int64, device="npu")
+    with dispatch_benchmark(buffer, enabled=args.dispatch_barrier) as diagnostics:
+        diagnostics.update(profile=profile, timeline_profile=timeline)
+        result = invoke()
+        buffer._runtime.stream.synchronize()
+        validate(result)
+    cores = metrics["decode_profile"](profile.cpu().tolist(), rank, fp8=fp8, weights=weights, world=world)
+    trace = exporter["perfetto_trace"](
+        cores,
+        timeline.cpu().tolist(),
+        rank=rank,
+        world=world,
+        scenario=scenario,
+        fp8=fp8,
+        weights=weights,
+        metadata=dict(
+            tokens_per_rank=args.tokens,
+            hidden=args.hidden,
+            topk=args.topk,
+            experts=args.experts,
+            dtype="fp8" if fp8 else "bf16",
+            with_weights=weights,
+            seed=args.seed,
+            deduplication="rank" if args.rank_dedup else "server",
+            entry_barrier=args.dispatch_barrier,
+            source_sha256=info["source_sha256"],
+        ),
+    )
+    path = args.output / "diagnostics" / scenario / f"rank-{rank}.dispatch.perfetto.json"
+    exporter["write_timeline"](path, trace)
+    log(f"dispatch.timeline precision_checked=1 perfetto={path}")
+
+
 def notify_profile_call(buffer, handle, experts):
     """Prepare the existing native Notify entry independently of payload dispatch."""
     import torch
@@ -1658,9 +1698,26 @@ def main():
     _profile["add_random_route_args"](parser)
     _profile["add_dedup_args"](parser)
     parser.add_argument("--repeat", type=int, default=3)
+    parser.add_argument(
+        "--without-weights", action="store_true", help="Validate and profile only calls without weights"
+    )
     parser.add_argument("--output", type=Path, required=True)
     add_profile_args(parser, ("notify", "dispatch"))
     add_dispatch_barrier_arg(parser)
+    timeline = parser.add_mutually_exclusive_group()
+    timeline.add_argument(
+        "--kernel-timeline",
+        choices=("fresh", "cached", "both"),
+        default="both",
+        help="Export per-AIV payload traces (default: both)",
+    )
+    timeline.add_argument(
+        "--no-kernel-timeline",
+        dest="kernel_timeline",
+        action="store_const",
+        const=None,
+        help="Skip the instrumented Dispatch calls",
+    )
     args = parser.parse_args()
     _profile["resolve_dedup_args"](args)
     if args.rank_dedup and args.ep_size not in (8, 16):
@@ -1756,10 +1813,10 @@ def worker(local_rank, args):
             log(f"route={mode} routes_and_notify_golden.done")
             for fp8 in dtypes:
                 context = f"dtype={'fp8' if fp8 else 'bf16'} route={mode}"
-                for with_weights in (False, True):
+                for with_weights in (False,) if args.without_weights else (False, True):
                     handle = None
                     for generation in range(args.repeat):
-                        use_weights = with_weights if generation % 2 == 0 else not with_weights
+                        use_weights = not args.without_weights and (with_weights == (generation % 2 == 0))
                         iteration = (
                             f"{context} weights_case={with_weights} weights={use_weights} "
                             f"iter={generation + 1}/{args.repeat}"
@@ -1811,33 +1868,60 @@ def worker(local_rank, args):
                             assert_bytes(weights, expected_weights, "weights")
                         elif weights is not None:
                             raise AssertionError("Weights returned when none were supplied")
+                        if generation == 0 and (args.kernel_timeline or args.profile_op == "dispatch"):
+
+                            def invoke_dispatch_profile(cached=True):
+                                result = buffer.dispatch(
+                                    x,
+                                    topk_idx=None if cached else indices,
+                                    topk_weights=w,
+                                    num_experts=None if cached else args.experts,
+                                    handle=handle if cached else None,
+                                    do_expand=True,
+                                    async_with_compute_stream=True,
+                                )
+                                result[-1].current_stream_wait()
+                                return result
+
+                            def validate_dispatch_profile(result, cached=True):
+                                received, _, returned_weights, traced_handle, _ = result
+                                if cached:
+                                    if traced_handle is not handle:
+                                        raise AssertionError("Profile dispatch replaced the routing handle")
+                                else:
+                                    check_handle(traced_handle, notify_golden, rank, routes, args.experts)
+                                assert_bytes(received[0] if fp8 else received, expected, "profile dispatch hidden")
+                                if fp8:
+                                    assert_bytes(received[1], expected_scales, "profile dispatch scales")
+                                if use_weights:
+                                    assert_bytes(returned_weights, expected_weights, "profile dispatch weights")
+                                elif returned_weights is not None:
+                                    raise AssertionError("Profile dispatch unexpectedly returned weights")
+
+                        if args.kernel_timeline and generation == 0:
+                            variants = (
+                                ("fresh", "cached") if args.kernel_timeline == "both" else (args.kernel_timeline,)
+                            )
+                            for variant in variants:
+                                cached = variant == "cached"
+                                capture_kernel_timeline(
+                                    args,
+                                    rank,
+                                    world,
+                                    f"{mode}-{'fp8' if fp8 else 'bf16'}-weights{int(use_weights)}-{variant}",
+                                    buffer,
+                                    lambda: invoke_dispatch_profile(cached),
+                                    lambda result: validate_dispatch_profile(result, cached),
+                                    info,
+                                    log,
+                                    fp8=fp8,
+                                    weights=use_weights,
+                                )
                         if args.profile_op and generation == 0 and (args.profile_op != "notify" or not with_weights):
                             if args.profile_op == "notify":
                                 invoke, validate = notify_profile_call(buffer, handle, args.experts)
                             else:
-
-                                def invoke():
-                                    result = buffer.dispatch(
-                                        x,
-                                        topk_weights=w,
-                                        handle=handle,
-                                        do_expand=True,
-                                        async_with_compute_stream=True,
-                                    )
-                                    result[-1].current_stream_wait()
-                                    return result
-
-                                def validate(result):
-                                    received, _, returned_weights, returned_handle, _ = result
-                                    if returned_handle is not handle:
-                                        raise AssertionError("Profile dispatch replaced the routing handle")
-                                    assert_bytes(received[0] if fp8 else received, expected, "profile dispatch hidden")
-                                    if fp8:
-                                        assert_bytes(received[1], expected_scales, "profile dispatch scales")
-                                    if use_weights:
-                                        assert_bytes(returned_weights, expected_weights, "profile dispatch weights")
-                                    elif returned_weights is not None:
-                                        raise AssertionError("Profile dispatch unexpectedly returned weights")
+                                invoke, validate = invoke_dispatch_profile, validate_dispatch_profile
 
                             alignment = (
                                 dispatch_benchmark(buffer, enabled=args.dispatch_barrier)

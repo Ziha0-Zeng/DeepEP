@@ -199,7 +199,8 @@ def test_without_replacement_golden_and_local_priority(world, experts):
 
 
 def profile_combine(args, rank, scenario, buffer, expert, invoke, validate, info, log):
-    """Clean profiler capture, then one separately validated instrumented call."""
+    """Validate one instrumented call after any requested clean profiler capture."""
+    timeline_only = getattr(args, "kernel_timeline", False) and not args.profile_op
     api_events = []
     if getattr(args, "profile_api_time", False):
         call = invoke
@@ -220,7 +221,9 @@ def profile_combine(args, rank, scenario, buffer, expert, invoke, validate, info
     old = getattr(buffer, "_combine_diagnostics", None)
     try:
         buffer._combine_diagnostics = None
-        clean = _notify["profile_operator"](args, rank, scenario, invoke, validate, info, log)
+        clean = (
+            None if timeline_only else _notify["profile_operator"](args, rank, scenario, invoke, validate, info, log)
+        )
         if api_events:
             assert len(api_events) == args.profile_warmup + args.profile_iters
             durations = [a.elapsed_time(b) * 1000 for a, b in api_events[args.profile_warmup :]]
@@ -238,12 +241,16 @@ def profile_combine(args, rank, scenario, buffer, expert, invoke, validate, info
             )
             (args.output / f"rank-{rank}.api-timings.json").write_text(json.dumps(timing) + "\n", encoding="utf-8")
         if getattr(buffer, "_combine_last_reuse_tokens", 0):
+            if timeline_only:
+                raise RuntimeError("Combine reuse kernel does not support this timeline")
             if clean["kernel"] != "combine_reuse_kernel":
                 raise RuntimeError("Reuse profiling selected the wrong kernel")
             return dict(clean_profile=clean, reuse_tokens=buffer._combine_last_reuse_tokens, precision_checked=True)
+        if getattr(args, "kernel_timeline", None) is False:
+            return dict(clean_profile=clean, precision_checked=True)
         kernel = "combine_ep8_kernel" if getattr(args, "ep8_rank_pipeline", False) else "combine_kernel"
         profile_kernel = kernel.replace("_kernel", "_profile_kernel")
-        if clean["kernel"] != kernel:
+        if clean is not None and clean["kernel"] != kernel:
             raise RuntimeError("Combine performance must use the uninstrumented kernel")
         # The summary is fixed-size; chunk GM records scale with cores/groups/chunks.
         # Allocation, readback and export are outside clean profiling.
@@ -285,6 +292,10 @@ def profile_combine(args, rank, scenario, buffer, expert, invoke, validate, info
             chunk_tokens=chunk_tokens,
             ep8_rank_pipeline=getattr(args, "ep8_rank_pipeline", False),
         )
+        if getattr(args, "kernel_timeline", False) and any(
+            e["kind"] == "final_reduce" and "FinalDrainBegin" not in e["times_ticks"] for e in events
+        ):
+            raise RuntimeError("Rebuild/install the wheel with Combine final-drain timeline markers")
         directory = args.output / "diagnostics" / scenario
         directory.mkdir(parents=True, exist_ok=True)
         peer_events = _combine_peers["decode"](
@@ -325,6 +336,7 @@ def profile_combine(args, rank, scenario, buffer, expert, invoke, validate, info
             ticks_per_us=1000,
             note=_combine_chunks["NOTE"],
             events=events,
+            core_phases=_combine_metrics["timeline_phases"](cores, weights=not args.without_weights),
         )
         temporary = chunk_path.with_suffix(".tmp")
         temporary.write_text(json.dumps(chunk_trace, separators=(",", ":")) + "\n", encoding="utf-8")
@@ -361,7 +373,9 @@ def profile_combine(args, rank, scenario, buffer, expert, invoke, validate, info
             source_sha256=info["source_sha256"],
             cores=cores,
             note=_combine_metrics["NOTE"] + " " + _combine_chunks["NOTE"],
-            clean_profile=dict(kernel=clean["kernel"], samples=clean["samples"], avg_us=clean["avg_us"]),
+            clean_profile=(
+                dict(kernel=clean["kernel"], samples=clean["samples"], avg_us=clean["avg_us"]) if clean else None
+            ),
         )
         # Also save immediately: later repeated-call checks or teardown can fail.
         directory = args.output / "diagnostics" / scenario
@@ -913,14 +927,15 @@ def worker(local_rank, args):
         raise RuntimeError("Rebuild/install all ranks with rank return support before --no-server-dedup")
     if args.topk > (args.ep_size + 7) // 8 and "elastic-combine-return-slots-v2" not in info.get("capabilities", []):
         raise RuntimeError("Rebuild/install all ranks with expanded Combine return slots")
-    if args.profile_op and not {
+    collect_profile = args.profile_op or getattr(args, "kernel_timeline", False)
+    if collect_profile and not {
         "elastic-combine-profile-v4",
         "elastic-combine-peers-v1",
         "elastic-combine-chunk-tuning-v1",
     }.issubset(info.get("capabilities", [])):
         raise RuntimeError("Rebuild/install all ranks for Combine profile v3 and peers v1 before profiling")
     if "runtime-combine-sparse-qp-v1" not in info.get("capabilities", []) or (
-        args.profile_op and "elastic-combine-chunks-v2" not in info.get("capabilities", [])
+        collect_profile and "elastic-combine-chunks-v2" not in info.get("capabilities", [])
     ):
         raise RuntimeError("Rebuild/install all ranks for Combine sparse QPs and chunk diagnostics")
     torch.npu.set_device(local_rank)
@@ -1070,6 +1085,7 @@ def run_case(buffer, args, rank, world, info, log, references):
     modes = _ROUTES if args.route == "all" else (args.route,)
     checks, retained, retained_weights = 0, None, None
     diagnostics, traffic, input_allocations = [], {}, []
+    collect_profile = args.profile_op or getattr(args, "kernel_timeline", False)
     for mode in modes:
         log(f"route={mode} routes_and_expert_rows.begin (CPU)")
         routes = make_combine_routes(world, args.tokens, args, mode)
@@ -1217,7 +1233,7 @@ def run_case(buffer, args, rank, world, info, log, references):
             else:
                 weight_golden = expected_weights(routes, args.experts, rank, generation)
                 assert_combine_equal(values, weight_golden, f"{context} weights", progress=log)
-            if args.profile_op and generation == 0:
+            if collect_profile and generation == 0:
 
                 def invoke():
                     result = buffer.combine(expert, handle, topk_weights=weights, async_with_compute_stream=True)
@@ -3208,6 +3224,12 @@ def main():
     _notify["add_random_route_args"](parser)
     parser.add_argument("--output", type=Path, required=True)
     _notify["add_profile_args"](parser, ("combine",))
+    parser.add_argument(
+        "--kernel-timeline",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Export the per-AIV kernel and chunk timeline (default for standard Combine)",
+    )
     args = parser.parse_args()
     _notify["resolve_dedup_args"](args, "no_server_dedup")
     args.ep8_rank_pipeline = args.ep_size == 8 and args.no_server_dedup
@@ -3217,6 +3239,10 @@ def main():
         parser.error("Reuse requires server deduplication")
     if args.profile_api_time and args.profile_op != "combine":
         parser.error("--profile-api-time requires --profile-op combine")
+    if args.kernel_timeline and (args.reuse_window_tokens or args.combine_capacity_mib):
+        parser.error("--kernel-timeline requires the standard Combine kernel")
+    if args.kernel_timeline is None:
+        args.kernel_timeline = not (args.reuse_window_tokens or args.combine_capacity_mib)
     _notify["validate_random_route_args"](parser, args)
     _notify["validate_profile_args"](parser, args)
     if args.golden_notify and args.check_dispatch:

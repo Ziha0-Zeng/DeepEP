@@ -196,6 +196,39 @@ def decode_profile(
     return cores
 
 
+def timeline_phases(cores, *, weights):
+    """Use recorded boundaries for slices; accumulated counters have no timeline position."""
+    tracks = []
+    for core in cores:
+        v = dict(zip(FIELDS, core["raw_words"]))
+        intervals = [
+            ("Combine kernel", "Begin", "End"),
+            ("Initialize and load controls", "Begin", "InitDone"),
+            ("Gather and return producer", "ProducerBegin", "ProducerEnd"),
+            ("Wait for source rows and reduce", "SourceBegin", "SourceEnd"),
+            ("Wait for outgoing queues", "QuietBegin", "QuietEnd"),
+            ("Wait for incoming returns", "ReturnsBegin", "ReturnsEnd"),
+        ]
+        if core["role"] == "local":
+            intervals.extend(
+                [
+                    ("Gather local contributions", "ProducerBegin", "GatherEnd"),
+                    ("Return rows to local peers", "LocalReturnBegin", "LocalReturnEnd"),
+                ]
+            )
+        if weights:
+            intervals.extend(
+                [
+                    ("Send return weights", "WeightSendBegin", "WeightSendEnd"),
+                    ("Wait for return weights", "WeightWaitBegin", "WeightWaitEnd"),
+                ]
+            )
+        tracks.append(
+            dict(core=core["core"], role=core["role"], phases=[(name, v[a], v[b]) for name, a, b in intervals])
+        )
+    return tracks
+
+
 def summarize(reports):
     if not reports:
         raise ValueError("No Combine rank reports")

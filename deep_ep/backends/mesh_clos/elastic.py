@@ -974,6 +974,11 @@ class ElasticBuffer:
                         tensors["benchmark_barriers"] = diagnostics.get("benchmark_barriers", False)
                         tensors["benchmark_entry_barrier"] = diagnostics.get("benchmark_entry_barrier", False)
                         tensors["profile"] = diagnostics.get("profile")
+                        timeline = diagnostics.get("timeline_profile")
+                        if timeline is not None:
+                            if getattr(native, "dispatch_timeline_version", lambda: 0)() != 1:
+                                raise RuntimeError("Rebuild/install all ranks for Dispatch timeline v1")
+                            tensors["timeline_profile"] = timeline
                         tensors["weight_profile"] = diagnostics.get("weight_profile")
                         tensors["rotation_wqes"] = diagnostics.get("rotation_wqes", 4)
                         tensors["detail_profile"] = diagnostics.get("detail_profile")

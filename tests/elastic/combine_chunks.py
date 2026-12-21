@@ -11,11 +11,11 @@ VERSION, MAGIC, WORDS, TICKS_PER_US = 2, 0x43484B50, 36, 1000
 FIELDS = (
     "Magic Version Sample KindId Core Group Chunk Peer Begin WaitBegin Ready WorkBegin WorkEnd End Tokens Rows "
     "DirectRows ReducedRows FirstSend0 LastSend0 FirstSend1 LastSend1 FirstDirect LastDirect FirstReduced "
-    "LastReduced PayloadWqes Sos PeerMask WindowEnd Flags Reserved BarrierBegin BarrierEnd Lane0Rows Lane1Rows"
+    "LastReduced PayloadWqes Sos PeerMask WindowEnd Flags FinalDrainBegin BarrierBegin BarrierEnd Lane0Rows Lane1Rows"
 ).split()
 KINDS = {1: "gather", 2: "gateway_reduce", 3: "cross_send", 4: "local_return", 5: "final_reduce"}
 SEND_FIELDS = FIELDS[18:26]
-TIME_FIELDS = FIELDS[8:14] + SEND_FIELDS + ["BarrierBegin", "BarrierEnd"]
+TIME_FIELDS = FIELDS[8:14] + SEND_FIELDS + ["BarrierBegin", "BarrierEnd", "FinalDrainBegin"]
 NOTE = (
     "Rank-local system-counter timestamps; devices are not clock-aligned. "
     "Cross send times are measured immediately after payload SQ doorbell updates, not UB staging or remote arrival. "
@@ -24,6 +24,7 @@ NOTE = (
     "rank-local synchronization of the 16 send owners, after WorkEnd and before End. "
     "Gateway reduce ends after existing output-store drains and reduce_done publication; tokens=0 means no reduction. "
     "Final reduce adds diagnostic-only per-chunk local drains; incoming readiness is still observed per SO window. "
+    "The final bank drain is a separate slice inside final-reduce work. "
     "Gather/local-return work_end describes issue/publication, not an independent remote-arrival measurement. "
     "Use the separate uninstrumented profiling invocation for performance."
 )
@@ -205,7 +206,11 @@ def perfetto_trace(trace, source_name):
     events, rank = trace["events"], trace["rank"]
     if not events:
         raise ValueError("Empty chunk data")
-    origin = min(t for e in events for t in e["times_ticks"].values())
+    core_phases = trace.get("core_phases", ())
+    origin = min(
+        min(t for e in events for t in e["times_ticks"].values()),
+        min((begin for track in core_phases for _, begin, _ in track["phases"]), default=float("inf")),
+    )
     kinds = ("gather", "local_return", "cross_send", "gateway_reduce", "final_reduce")
     lanes = sorted({(e["core"], e["kind"], e["group"]) for e in events}, key=lambda x: (x[0], kinds.index(x[1]), x[2]))
     tids = {lane: i + 1 for i, lane in enumerate(lanes)}
@@ -240,6 +245,30 @@ def perfetto_trace(trace, source_name):
         "final_reduce": "WorkEnd includes diagnostic-only chunk-local drains; incoming readiness is observed per SO window.",
     }
     timed, seen, track_slices = [], set(), {tid: [] for tid in tids.values()}
+    for tid, track in enumerate(core_phases, start=len(tids) + 1):
+        core, role = track["core"], track["role"]
+        metadata.append(
+            dict(ph="M", pid=pid, tid=tid, name="thread_name", args=dict(name=f"AIV {core:02d} | {role} | kernel"))
+        )
+        metadata.append(dict(ph="M", pid=pid, tid=tid, name="thread_sort_index", args=dict(sort_index=core - 64)))
+        track_slices[tid] = []
+        kernel_begin, kernel_end = track["phases"][0][1:]
+        for name, begin, end in track["phases"]:
+            if not 0 < kernel_begin <= begin <= end <= kernel_end:
+                raise ValueError(f"Invalid Combine kernel interval: core={core} {name}")
+            if end > begin:
+                event = dict(
+                    ph="X",
+                    pid=pid,
+                    tid=tid,
+                    name=name,
+                    cat="combine.kernel",
+                    ts=(begin - origin) / TICKS_PER_US,
+                    dur=(end - begin) / TICKS_PER_US,
+                    args=dict(rank=rank, core=core, role=role),
+                )
+                track_slices[tid].append((begin, end, name))
+                timed.append((begin, begin - end, tid, len(timed), event))
     for e in events:
         core, kind, group, chunk = e["core"], e["kind"], e["group"], e["chunk"]
         identity = core, kind, group, chunk
@@ -307,6 +336,10 @@ def perfetto_trace(trace, source_name):
             )
             emit(wait_name, t["WaitBegin"], t["Ready"], dict(start_field="WaitBegin", end_field="Ready"))
         reduction = kind in ("gateway_reduce", "final_reduce") and counters["Tokens"] > 0
+        if "FinalDrainBegin" in t and (
+            kind != "final_reduce" or not work_begin <= t["FinalDrainBegin"] <= t["WorkEnd"]
+        ):
+            raise ValueError(f"Invalid final local pipeline drain: {identity}")
         work_name = kind if not kind.endswith("reduce") or reduction else "no_reduce"
         if has_work:
             emit(
@@ -316,6 +349,10 @@ def perfetto_trace(trace, source_name):
                 dict(counters=counters, start_field="WorkBegin", end_field="WorkEnd", semantics=semantics[kind]),
             )
         if reduction:
+            if "FinalDrainBegin" in t:
+                drain = t["FinalDrainBegin"]
+                emit("final_reduce | load, reduce and issue stores", t["WorkBegin"], drain)
+                emit("final_reduce | drain input and output banks", drain, t["WorkEnd"])
             emit(
                 f"{kind}_done | chunk {chunk:02d}",
                 t["WorkEnd"],

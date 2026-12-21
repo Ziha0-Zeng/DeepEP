@@ -281,6 +281,7 @@ __aicore__ inline void PublishPeerCompletionSignal(int32_t dst_rank, int32_t cur
 // independent cores; self-copy has no QP.
 struct DeepepSecondaryState {
     uint64_t profile = 0;
+    uint64_t timeline = 0;
     uint64_t* detail = nullptr;
     uint32_t detail_mode = 0, detail_phase = 0;
     uint32_t wqe_cache_valid = 0;
@@ -394,6 +395,7 @@ __aicore__ inline __gm__ uint64_t* DeepepLocalPrimaryDone(DeepepSecondaryState& 
                                               (s.world >= 128U ? 40960U : 16384U) + uint64_t(worker) * 512U);
 }
 
+template <bool Profile>
 __aicore__ inline void DispatchDeepepLocalCopy(DeepepPrimaryState& p, __ubuf__ uint8_t* wqe,
                                                AscendC::TBuf<AscendC::QuePosition::VECCALC>& copy,
                                                AscendC::TBuf<AscendC::QuePosition::VECCALC>& slots)
@@ -429,6 +431,7 @@ __aicore__ inline void DispatchDeepepLocalCopy(DeepepPrimaryState& p, __ubuf__ u
     auto* done = DeepepLocalPrimaryDone(s, worker);
     *done = s.magic;
     dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(done));
+    dispatch_timeline::Mark<Profile>(s.timeline, dispatch_timeline::LocalCopyPublished);
 
     // Other writers need not wait for worker0; each has drained its own copy.
     // Self expansion starts only after every active writer has published done.
@@ -437,6 +440,7 @@ __aicore__ inline void DispatchDeepepLocalCopy(DeepepPrimaryState& p, __ubuf__ u
             aclshmem_uint64_wait_until(DeepepLocalPrimaryDone(s, i), ACLSHMEM_CMP_EQ, s.magic);
         }
         PublishPeerCompletionSignal(s.rank, s.rank, GetGroupRankIndex(s.rank, s.world), 1U, s.sync, wqe);
+        dispatch_timeline::Mark<Profile>(s.timeline, dispatch_timeline::LocalCopyJoinEnd);
     }
 }
 
@@ -466,6 +470,7 @@ __aicore__ inline void Dispatch(GM_ADDR workspace, GM_ADDR destinations, GM_ADDR
 {
     const uint32_t core = GetBlockIdx(), cores = 64U;
     const uint64_t profile = t.profile + uint64_t(core) * 256U;
+    const uint64_t timeline = dispatch_timeline::Row<Profile>(t.timeline_profile, core);
     DispatchDetail<Profile> detail;
     DispatchProfileMark<Profile>(profile, 0U);
     TPipe pipe;
@@ -508,6 +513,7 @@ __aicore__ inline void Dispatch(GM_ADDR workspace, GM_ADDR destinations, GM_ADDR
         DeepepSecondaryState s{};
         if constexpr (Profile) {
             s.profile = profile;
+            s.timeline = timeline;
             s.detail = detail.data();
             s.detail_mode = t.detail_mode;
         }
@@ -541,11 +547,12 @@ __aicore__ inline void Dispatch(GM_ADDR workspace, GM_ADDR destinations, GM_ADDR
             if (core + 1U < s.lanes) {
                 const uint32_t peer = t.rank / 8U * 8U + (t.rank % 8U + core + 1U) % s.lanes;
                 EnsureDeepepPeerAddress(s, peer);
+                dispatch_timeline::Mark<Profile>(timeline, dispatch_timeline::FmAddressReady);
             }
             DispatchDeepepLocalPeer<Profile>(p, wqe, slots, profile);
 
         } else {
-            DispatchDeepepLocalCopy(p, wqe, copy, slots);
+            DispatchDeepepLocalCopy<Profile>(p, wqe, copy, slots);
         }
         DispatchProfileMark<Profile>(profile, 4U);
         if (core < 7U || core >= local_first) {
@@ -560,9 +567,15 @@ __aicore__ inline void Dispatch(GM_ADDR workspace, GM_ADDR destinations, GM_ADDR
     // the stream event can release a consumer. No collective barrier kernel.
     DispatchProfileMark<Profile>(profile, 6U);
     DrainDispatchStores<Profile>(t, detail.data());
+    dispatch_timeline::Mark<Profile>(timeline, dispatch_timeline::StoresDrained);
     WaitDispatchIncoming(workspace, t, wqe_buffer);
     DispatchProfileMark<Profile>(profile, 7U);
     if constexpr (Profile) {
+        if (timeline) {
+            reinterpret_cast<__gm__ uint64_t*>(timeline)[dispatch_timeline::Version] = dispatch_timeline::kVersion;
+            dcci_cachelines(reinterpret_cast<__gm__ uint8_t*>(timeline),
+                            dispatch_timeline::kWords * sizeof(uint64_t));
+        }
         if (t.detail_profile) {
             auto* d = detail.data();
             d[17] = t.rotation_wqes;

@@ -9,6 +9,7 @@
 #include <array>
 #include "kernels/dispatch/tiling.hpp"
 #include "kernels/dispatch/launch.hpp"
+#include "kernels/dispatch/profile_layout.hpp"
 #include "kernels/notify/launch.hpp"
 #include "runtime/session.hpp"
 
@@ -79,6 +80,7 @@ void bind_dispatch(py::module_& module)
         py::arg("rank"), py::arg("world"), py::arg("tokens"), py::arg("topk"), py::arg("experts"), py::arg("rows"),
         py::arg("fp8"), py::arg("weights") = false, py::arg("hidden") = 7168);
     module.def("dispatch_plan_bytes", &ascend_deepep::DispatchPlanBytes);
+    module.def("dispatch_timeline_version", [] { return dispatch_timeline::kVersion; });
     module.def("dispatch", [](Session& session, py::dict tensors, int tokens, int topk, int experts, int rows,
                               int local_rows, bool fp8, uintptr_t stream_address) {
         if (session.combine_only()) throw std::invalid_argument("Dispatch requires combine_only=False");
@@ -138,6 +140,11 @@ void bind_dispatch(py::module_& module)
         }
         if (tensors.contains("profile") && !tensors["profile"].is_none()) {
             config.profile = reinterpret_cast<uint64_t>(pointer(tensors["profile"], {64, 32}, "int64", device));
+        }
+        if (tensors.contains("timeline_profile") && !tensors["timeline_profile"].is_none()) {
+            if (!config.profile) throw std::invalid_argument("Dispatch timeline requires the main profile");
+            config.timeline_profile = reinterpret_cast<uint64_t>(
+                pointer(tensors["timeline_profile"], {64, dispatch_timeline::kWords}, "int64", device));
         }
         if (config.weight_profile && (!config.profile || !weights || !session.peer_table())) {
             throw std::invalid_argument("Weight diagnostics require a main profile and peer-table weights");

@@ -138,6 +138,7 @@ __aicore__ inline void Run(GM_ADDR workspace, const DispatchTiling& t, const Pee
     Peer state[ascend_deepep::scale_pipeline::kMaxPeers]{};
     uint32_t pending = 0U;
     uint64_t c[24]{};
+    const uint64_t timeline = dispatch_timeline::Row<Profile>(t.timeline_profile, owner + 32U);
     c[0] = Clock<Profile>();
     c[20] = peers;
     c[21] = layout.batch;
@@ -156,6 +157,7 @@ __aicore__ inline void Run(GM_ADDR workspace, const DispatchTiling& t, const Pee
         WaitDispatchPeerEpoch(workspace, t, state[p].rank);
     }
     // One GM route/weight load per tile, independent of the number of peers.
+    dispatch_timeline::Mark<Profile>(timeline, dispatch_timeline::WeightEpochReady);
     for (uint32_t begin = 0; begin < routes; begin += layout.tile) {
         const uint32_t n = routes - begin < layout.tile ? routes - begin : layout.tile;
         const uint32_t padded = (n + 63U) & ~63U;
@@ -241,6 +243,7 @@ __aicore__ inline void Run(GM_ADDR workspace, const DispatchTiling& t, const Pee
     c[13] = Clock<Profile>() - start;
     c[4] += c[13];
     c[1] = Clock<Profile>();
+    dispatch_timeline::Mark<Profile>(timeline, dispatch_timeline::WeightReceiveBegin);
     auto packed = scratch.GetWithOffset<uint8_t>(layout.buffer_bytes, layout.packed_offset);
     auto meta = scratch.GetWithOffset<int32_t>(layout.buffer_bytes / 4U, layout.packed_offset);
     for (uint32_t source = owner; source < t.world; source += 32U) {
@@ -249,6 +252,7 @@ __aicore__ inline void Run(GM_ADDR workspace, const DispatchTiling& t, const Pee
         }
         auto* region = workspace + inbox + uint64_t(source) * region_stride;
         start = Clock<Profile>();
+        const uint64_t wait_begin = start;
         DispatchAggregatePacket::Wait(region, 1U, t.generation, wqe_scratch);
         NativeLoadPacket(headers, reinterpret_cast<__gm__ uint64_t*>(region), 64U);
         const uint64_t count = headers.GetValue(1U), entries = headers.GetValue(2U);
@@ -267,9 +271,11 @@ __aicore__ inline void Run(GM_ADDR workspace, const DispatchTiling& t, const Pee
             LocalExpand(meta, errors, t, plan, n);
         }
         c[6] += Clock<Profile>() - start;
+        dispatch_timeline::Source<Profile>(timeline, dispatch_timeline::WeightSources, source, wait_begin, start);
     }
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
     c[2] = Clock<Profile>();
+    dispatch_timeline::Mark<Profile>(timeline, dispatch_timeline::WeightReceiveEnd);
     c[15] = 1U;
     for (uint32_t i = 0; i < 128U; ++i) {
         if (errors.GetValue(i)) {

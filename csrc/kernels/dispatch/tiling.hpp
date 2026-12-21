@@ -44,6 +44,7 @@ struct DispatchTiling {
     uint64_t weight_inbox = 0, weight_inbox_stride = 0;
     uint32_t weight_capacity = 0, output_rows = 0;
     uint64_t profile = 0;  // Optional [64,32] uint64 per-AIV diagnostics, outside SHMEM.
+    uint64_t timeline_profile = 0;  // Extra phase timestamps alongside the main profile.
     uint64_t peer_table = 0, generation = 0, peer_book = 0, done = 0, plan_phase_bytes = 0;
     uint64_t plan_rows_offset = 0, plan_scratch_offset = 0, plan_mailbox_offset = 0;
     uint32_t rank, world, tokens, topk, rows, address_stride, fp8, hidden;

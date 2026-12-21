@@ -26,6 +26,37 @@ HT Dispatch 性能用例默认在每次预热和采样的 kernel 前插入设备
 
 每个 rank 在 `output/profile/<op>/<scenario>/rank_<rank>/<timestamp>/` 保存配置 `capture.json`、profiler 记录和 `summary.json`。预热后采集指定次数，检查样本完整性及输出正确性，再报告逐 rank 的原始样本、均值、中位数、最小值和最大值，单位为微秒。没有自动生成跨 rank 汇总；不得将某个 rank 的结果标为全作业耗时，也不能将 kernel 时间标为完整 API 或 MoE 前向时延。
 
+## 在 Perfetto 查看 HT 核内阶段
+
+`test_dispatch.py` 默认采集 fresh 和 cached 的 payload timeline。`test_combine.py` 默认采集标准
+Combine kernel 的 timeline。两个测试都可以使用 `--no-kernel-timeline` 关闭独立的插桩采样。
+
+用同一源码在所有节点[构建并安装 wheel](build.md)。下面以 4 台机器各 8 卡为例，使用 200B 场景参数
+`M=4096, H=3584, E=256, topk=8, EP=32`。每台机器使用相同的 `MASTER_ADDR`，分别设置
+`NODE_RANK=0..3`，并为两个作业预留不同的引导端口。输出目录按节点区分，可写到共享目录。
+
+```bash
+common=(--ep-size 32 --nproc-per-node 8 --node-rank "$NODE_RANK" --master-addr "$MASTER_ADDR"
+        --tokens 4096 --hidden 3584 --experts 256 --topk 8 --route random --seed 0
+        --repeat 2 --without-weights)
+out="/mnt/share/deepep-ht-trace/node-${NODE_RANK}"
+
+python -u tests/elastic/test_dispatch.py "${common[@]}" --dtype fp8 \
+  --master-port 59784 --output "$out/dispatch"
+
+python -u tests/elastic/test_combine.py "${common[@]}" --with-dispatch --dispatch-dtype fp8 \
+  --master-port 59884 --output "$out/combine"
+```
+
+Dispatch 也可用 `--dtype bf16`。Combine 的专家输出和归并数据为 BF16。
+在 [Perfetto UI](https://ui.perfetto.dev/) 选择 **Open trace file**，打开
+`diagnostics/<scenario>/rank-*.dispatch.perfetto.json` 或 `rank-*.chunks.perfetto.json`。
+Combine 的 `rank-*.peers.perfetto.json` 还包含按 peer 的提交、credit 和等待细节。
+
+- **Dispatch** 按 AIV 显示地址发布、FM 发送与转发、本地复制与展开、Clos relay/direct 提交、CQE/ACK 等待、收包完成，以及逐来源的 FP8 scale 等待和展开。`fresh` 与 `cached` 各输出一份 payload trace。fresh 的 Notify 可另用 `--profile-op notify` 采集。
+- **Combine** 在同一份 chunk 文件显示 AIV kernel 概览和分块阶段，包括 gather、gateway reduce、跨机提交、本地回传、SO window 等待、最终归并和输入输出缓冲区排空。Prepare 有独立的 profiler 记录。
+- 每个文件使用该 rank 的 Ascend950 设备计数器，同卡 AIV 共用时间原点。不同 rank 的 trace 时间原点独立。阶段标记描述 AIV 观察到的提交或完成。带宽及性能数字继续使用独立的无插桩 profiler 采样。
+
 ## HT peer-table Event 计时
 
 `run_peer_table_check.py` 使用 NPU Event 记录 dispatch 设备区间，`--kernel-profile` 另外采集插桩结果，`--routing-profile` 增加 fresh handle 的 Notify/建表采样。Notify 总时间已经包含建表子区间，不能重复相加。冷初始化的 Host 同步以及 Python 分配/校验不在对应设备 Event 区间内。

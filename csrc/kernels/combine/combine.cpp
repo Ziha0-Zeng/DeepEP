@@ -2840,6 +2840,7 @@ __aicore__ inline void Combine(GM_ADDR workspace, GM_ADDR input, GM_ADDR forward
             }
             // Drain this window before reusing its input/output banks.
             // EP8 consumers join only at the terminal barrier.
+            profile.ChunkMark(chunks::FinalDrainBegin);
             for (uint32_t slot = 0; slot < kReduceOutputSlots; ++slot) {
                 if (source_output_store_pending[slot]) {
                     const auto output_event_id = slot == 0U ? EVENT_ID1 : EVENT_ID2;

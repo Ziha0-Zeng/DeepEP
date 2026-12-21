@@ -194,6 +194,7 @@ __aicore__ inline void Run(GM_ADDR workspace, const DispatchTiling& t, const Pee
         return;
     }
     const uint32_t worker = AscendC::GetBlockIdx() - 32U;
+    const uint64_t timeline = dispatch_timeline::Row<Profile>(t.timeline_profile, worker + 32U);
     const uint32_t routes = t.tokens * t.topk;
     const uint32_t shards = ascend_deepep::scale_pipeline::Shards(t.world);
     const uint32_t shard = shards > 1U ? worker / t.world : 0U;
@@ -243,6 +244,7 @@ __aicore__ inline void Run(GM_ADDR workspace, const DispatchTiling& t, const Pee
     // Tile-major: load/decode each route once for all peers, including cross-mesh_clos.
     // Partial batches and both UB faces persist across tile boundaries.
     const uint64_t tx_start = Clock<Profile>();
+    dispatch_timeline::Mark<Profile>(timeline, dispatch_timeline::ScaleEpochReady);
     {
         for (uint32_t begin = route_begin; begin < route_end && peers; begin += layout.tile) {
             const uint32_t n = route_end - begin < layout.tile ? route_end - begin : layout.tile;
@@ -352,6 +354,7 @@ __aicore__ inline void Run(GM_ADDR workspace, const DispatchTiling& t, const Pee
         }
         auto* region = workspace + t.inbox + uint64_t(source) * t.inbox_stride + inbox_offset;
         start = Clock<Profile>();
+        const uint64_t wait_begin = start;
         DispatchAggregatePacket::Wait(region, 1U, t.generation, wqe_scratch);
         NativeLoadPacket(headers, reinterpret_cast<__gm__ uint64_t*>(region), 64U);
         const uint64_t count = headers.GetValue(1U), entries = headers.GetValue(2U);
@@ -370,6 +373,7 @@ __aicore__ inline void Run(GM_ADDR workspace, const DispatchTiling& t, const Pee
             LocalExpand(packed, packed_slots, errors, t, plan, n);
         }
         c[6] += Clock<Profile>() - start;
+        dispatch_timeline::Source<Profile>(timeline, dispatch_timeline::ScaleSources, source, wait_begin, start);
     }
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
     c[2] = Clock<Profile>();

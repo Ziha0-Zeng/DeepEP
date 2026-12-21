@@ -2,6 +2,38 @@
 // Modified by huangxiaolan 2026
 
 #pragma once
+#include "profile_layout.hpp"
+
+namespace dispatch_timeline {
+template <bool Enabled>
+__aicore__ inline uint64_t Row(uint64_t base, uint32_t core)
+{
+    if constexpr (Enabled) return base ? base + uint64_t(core) * kWords * sizeof(uint64_t) : 0U;
+    return 0U;
+}
+
+template <bool Enabled>
+__aicore__ inline void Mark(uint64_t row, Field field)
+{
+    if constexpr (Enabled) {
+        if (row) reinterpret_cast<__gm__ uint64_t*>(row)[field] = AscendC::GetSystemCycle();
+    }
+}
+
+template <bool Enabled>
+__aicore__ inline void Source(uint64_t row, Field field, uint32_t peer, uint64_t wait, uint64_t ready)
+{
+    if constexpr (Enabled) {
+        if (!row) return;
+        const uint64_t end = AscendC::GetSystemCycle();
+        auto* output = reinterpret_cast<__gm__ uint64_t*>(row) + field + (peer / 32U) * kSourceWords;
+        output[0] = peer;
+        output[1] = wait;
+        output[2] = ready;
+        output[3] = end;
+    }
+}
+}  // namespace dispatch_timeline
 
 // Ascend 950 GetSystemCycle is a system counter (1000 ticks/us), not core MHz.
 // All intervals are subtracted within one AIV. Cross-device clocks are never joined.

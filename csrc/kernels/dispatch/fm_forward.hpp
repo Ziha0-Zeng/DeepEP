@@ -177,6 +177,7 @@ __aicore__ inline void ForwardPeer(DeepepSecondaryState& s, const DispatchTiling
         ends.SetValue(source, last);
         if (first == last) seen[source / 32U] |= 1U << (source % 32U);
     }
+    dispatch_timeline::Mark<Profile>(s.timeline, dispatch_timeline::ForwardPlanReady);
     if constexpr (Local) {
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
@@ -291,6 +292,7 @@ __aicore__ inline void ForwardPeer(DeepepSecondaryState& s, const DispatchTiling
     }
     if constexpr (Local) {
         if (!own_done) DispatchProfileMark<Profile>(profile, 10U);
+        dispatch_timeline::Mark<Profile>(s.timeline, dispatch_timeline::LocalForwardDrainBegin);
         const uint64_t drain_start = DispatchProfileClock<Profile>();
         WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
         WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
@@ -312,6 +314,7 @@ __aicore__ inline void ForwardPeer(DeepepSecondaryState& s, const DispatchTiling
         FinishFmRows(s, peer, wqe);
         DispatchProfileMark<Profile>(profile, 9U);
         aclshmemx_udma_qp_quiet(peer, 0U);
+        dispatch_timeline::Mark<Profile>(s.timeline, dispatch_timeline::FmQuietEnd);
         // The final SO/CQE completed primary + relay writes on this private SQ.
         // Publish separately from ready/checkpoint SO sinks; one peer uses UB.
         auto targets = metadata.Get<uint64_t>();

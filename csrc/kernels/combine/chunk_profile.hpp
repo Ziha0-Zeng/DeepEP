@@ -39,7 +39,7 @@ enum Field : uint32_t {
     PeerMask,
     WindowEnd,
     Flags,
-    Reserved,
+    FinalDrainBegin,  // Previously reserved; zero in older captures.
     BarrierBegin,
     BarrierEnd,
     Lane0Rows,

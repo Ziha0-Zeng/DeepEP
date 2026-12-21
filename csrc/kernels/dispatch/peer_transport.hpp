@@ -929,6 +929,7 @@ __aicore__ inline void DispatchClosSplitQp(DeepepPrimaryState& p, __ubuf__ uint8
     }
     FinishClosSplit<Profile>(state, *p.secondary);
     auto& s = *p.secondary;
+    dispatch_timeline::Mark<Profile>(s.timeline, dispatch_timeline::ClosQuietEnd);
     auto targets = copy.Get<uint64_t>();
     uint32_t count = 0U;
     for (uint32_t j = 0U; j < state.peer_count; ++j) {
